@@ -1,16 +1,69 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "e63fc8b160384a8472ed94b37cd48d97f0e3c82c", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "22b15a3c501449e9647d09729d09b635e26812d1", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
 // Display old versions through the six current types without rewriting their immutable events.
-const RECORD_TYPES=Object.freeze({finance:'财务',deadline:'DDL',calendar:'日程',note:'想法',action:'行动',excerpt:'摘抄'});
+const RECORD_TYPES=Object.freeze({deadline:'DDL',calendar:'日程',action:'行动',finance:'财务',note:'想法',excerpt:'摘抄'});
+const RECORD_TYPE_ORDER=Object.freeze(Object.keys(RECORD_TYPES));
 function recordType(data){const d=typeof data==='string'?{type:data}:data||{};return d.type==='artifact'?'note':d.type==='calendar'&&d.calendar?.kind==='deadline'?'deadline':d.type;}
 function recordTypeLabel(data){return RECORD_TYPES[recordType(data)]||'想法';}
+function recordTypeRank(data){const i=RECORD_TYPE_ORDER.indexOf(recordType(data));return i<0?RECORD_TYPE_ORDER.length:i;}
 function isScheduledRecord(data){return ['calendar','deadline'].includes(recordType(data));}
 // A deadline is a point. Legacy ranges retain their original fields in immutable events.
 function deadlinePoint(data){return data.calendar?.endTime||data.calendar?.time||'';}
 function recordCalendar(data){return recordType(data)==='deadline'?{kind:'deadline',time:deadlinePoint(data),endTime:'',location:''}:{...data.calendar,kind:'event',time:data.calendar?.time||''};}
+function recordMarkedTime(data){return isScheduledRecord(data)?recordCalendar(data).time||'':'';}
+function recordMarkedEndTime(data){return recordType(data)==='calendar'?recordCalendar(data).endTime||'':'';}
+function parseIsoTimestamp(value){const t=Date.parse(value||'');return Number.isFinite(t)?t:null;}
+function compareIsoAsc(a,b){const ta=parseIsoTimestamp(a),tb=parseIsoTimestamp(b);if(ta!==null&&tb!==null&&ta!==tb)return ta-tb;return String(a||'').localeCompare(String(b||''));}
+function compareIsoDesc(a,b){return compareIsoAsc(b,a);}
+function compareMarkedSlotAsc(a,b,{untimedFirst=false}={}){
+  const byDate=a.date.localeCompare(b.date);if(byDate)return byDate;
+  if(a.time!==b.time){
+    if(!a.time||!b.time)return untimedFirst?(a.time?1:-1):(a.time?-1:1);
+    return a.time.localeCompare(b.time);
+  }
+  return (a.endTime||'').localeCompare(b.endTime||'');
+}
+function compareMarkedSlotDesc(a,b){
+  const byDate=b.date.localeCompare(a.date);if(byDate)return byDate;
+  if(a.time!==b.time){
+    if(!a.time||!b.time)return a.time?-1:1;
+    return b.time.localeCompare(a.time);
+  }
+  return (b.endTime||'').localeCompare(a.endTime||'');
+}
+function todayRecordRank(record,date=''){
+  const matching=date?record.heads.filter(h=>h.data.date===date):record.heads;
+  const active=matching.length?matching:record.heads;
+  return Math.min(...active.map(h=>recordTypeRank(h.data)));
+}
+function sortTodayRecords(records,date=''){
+  return [...records].sort((a,b)=>todayRecordRank(a,date)-todayRecordRank(b,date)||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
+}
+function recordSortSlot(record,typeFilter='',ascending=false){
+  const matching=typeFilter?record.heads.filter(h=>recordType(h.data)===typeFilter):record.heads;
+  const active=matching.length?matching:record.heads;
+  const slots=active.map(h=>({date:h.data.date,time:recordMarkedTime(h.data),endTime:recordMarkedEndTime(h.data)}));
+  slots.sort(ascending?(a,b)=>compareMarkedSlotAsc(a,b,{untimedFirst:false}):compareMarkedSlotDesc);
+  return slots[0];
+}
+function sortRecordsForList(records,typeFilter=''){
+  const ascending=typeFilter==='deadline';
+  return records.map(record=>({record,slot:recordSortSlot(record,typeFilter,ascending)})).sort((a,b)=>{
+    const bySlot=ascending?compareMarkedSlotAsc(a.slot,b.slot,{untimedFirst:false}):compareMarkedSlotDesc(a.slot,b.slot);
+    if(bySlot)return bySlot;
+    return (ascending?compareIsoAsc(a.record.createdAt,b.record.createdAt):compareIsoDesc(a.record.createdAt,b.record.createdAt))||a.record.id.localeCompare(b.record.id);
+  }).map(x=>x.record);
+}
+function compareCalendarItems(x,y){
+  const byDate=x.date.localeCompare(y.date);if(byDate)return byDate;
+  const byType=recordTypeRank(x.recordType)-recordTypeRank(y.recordType);if(byType)return byType;
+  const byTime=compareMarkedSlotAsc({date:x.date,time:x.time||'',endTime:x.endTime||''},{date:y.date,time:y.time||'',endTime:y.endTime||''},{untimedFirst:x.recordType==='calendar'});
+  if(byTime)return byTime;
+  return compareIsoAsc(x.createdAt,y.createdAt)||x.id.localeCompare(y.id);
+}
 function deadlineCalendarForEdit(original,time){return recordType(original)==='deadline'&&original.calendar&&deadlinePoint(original)===time?{...original.calendar,kind:'deadline'}:{kind:'deadline',time};}
 // Monetary values are integer fen. Revisions replace the displayed head, never add to it.
 function parseAmountMinor(value){
@@ -202,10 +255,10 @@ function buildCalendarItems(config,events,start,end,projectId=''){
   for(const record of materialize(events))for(const head of record.heads){
     const d=head.data;if(d.archived||d.date<start||d.date>end||!recordInProject(d,projectId))continue;
     const type=recordType(d),scheduled=isScheduledRecord(d),kind=record.conflict?'conflict':type;
-    const calendar=scheduled?recordCalendar(d):null,time=calendar?.time||'';
-    items.push({id:`record:${record.id}:${head.id}`,recordId:record.id,date:d.date,title:d.text,kind,finance:d.finance,source:'record',recordType:type,projectId:d.projectId,projectIds:recordProjectIds(d),time,timeLabel:scheduled?calendarTimeLabel(calendar):kind==='conflict'?'待合并':recordTypeLabel(d),location:calendar?.location||'',createdAt:head.at,conflict:record.conflict});
+    const calendar=scheduled?recordCalendar(d):null,time=calendar?.time||'',endTime=type==='calendar'?calendar?.endTime||'':'';
+    items.push({id:`record:${record.id}:${head.id}`,recordId:record.id,date:d.date,title:d.text,kind,finance:d.finance,source:'record',recordType:type,projectId:d.projectId,projectIds:recordProjectIds(d),time,endTime,timeLabel:scheduled?calendarTimeLabel(calendar):kind==='conflict'?'待合并':recordTypeLabel(d),location:calendar?.location||'',createdAt:record.createdAt,headAt:head.at,conflict:record.conflict});
   }
-  return items.sort((x,y)=>x.date.localeCompare(y.date)||(x.time||'').localeCompare(y.time||'')||(x.createdAt||'').localeCompare(y.createdAt||'')||x.id.localeCompare(y.id));
+  return items.sort(compareCalendarItems);
 }
 function projectGanttRows(projects,events,range){
   const [a]=dayWindow(range.start),[,b]=dayWindow(range.end),duration=b-a;
@@ -230,6 +283,14 @@ function projectChoiceLabel(p,full=true){return `（${projectTypeLabel(p)}）`+(
 const projectCollator=new Intl.Collator('zh-CN-u-co-pinyin',{numeric:true,sensitivity:'base',ignorePunctuation:true});
 function projectInitial(title){const first=[...title].find(c=>/[\p{L}\p{N}]/u.test(c))||'';if(/^[a-z0-9]$/i.test(first))return first.toUpperCase();const boundaries=[...'阿芭擦搭蛾发噶哈击喀垃妈拿哦啪期然撒塌挖昔压匝'],letters='ABCDEFGHJKLMNOPQRSTWXYZ';for(let i=boundaries.length-1;i>=0;i--)if(projectCollator.compare(first,boundaries[i])>=0)return letters[i];return first;}
 function sortProjects(list){const order=Object.keys(PROJECT_TYPES);return [...list].sort((a,b)=>{const ai=order.indexOf(a.type),bi=order.indexOf(b.type),an=a.headings.join(''),bn=b.headings.join('');return (ai<0?6:ai)-(bi<0?6:bi)||projectInitial(an).localeCompare(projectInitial(bn),'en')||projectCollator.compare(an,bn)||a.id.localeCompare(b.id);});}
+function sortProjectsByStartDate(list){
+ return [...list].sort((a,b)=>{
+  const as=a.period?.start||'',bs=b.period?.start||'';
+  if(!!as!==!!bs)return as?-1:1;
+  const byStart=bs.localeCompare(as);if(byStart)return byStart;
+  return (a.sourceLeaf?0:1)-(b.sourceLeaf?0:1)||(a.sourceLeaf||0)-(b.sourceLeaf||0)||a.id.localeCompare(b.id);
+ });
+}
 function projectPickerChoices(projects,selection,mode='record'){
  const ids=selectedProjectIds(selection),selected=new Set(ids),entries=sortProjects(projects.filter(p=>mode==='deleted'||!p.archived||mode==='record'&&selected.has(p.id)||mode==='overview'&&projectHasConflict(p)));
  return {entries,ids:mode==='record'?ids:ids.filter(id=>entries.some(p=>p.id===id))};
