@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "43a6d6f2ddd69473a122f03bae1b0e3e80920147", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "839991f7d65d5d591e5fd08c90e6dde843ff7d55", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -18,6 +18,30 @@ function recordMarkedEndTime(data){return recordType(data)==='calendar'?recordCa
 function parseIsoTimestamp(value){const t=Date.parse(value||'');return Number.isFinite(t)?t:null;}
 function compareIsoAsc(a,b){const ta=parseIsoTimestamp(a),tb=parseIsoTimestamp(b);if(ta!==null&&tb!==null&&ta!==tb)return ta-tb;return String(a||'').localeCompare(String(b||''));}
 function compareIsoDesc(a,b){return compareIsoAsc(b,a);}
+const alphaCollator=new Intl.Collator('zh-CN-u-co-pinyin',{numeric:true,sensitivity:'base',ignorePunctuation:true});
+function sortInitial(text){
+  const first=[...String(text||'')].find(c=>/[\p{L}\p{N}]/u.test(c))||'';
+  if(!first)return '';
+  if(/^[a-z0-9]$/i.test(first))return first.toUpperCase();
+  const boundaries=[...'阿芭擦搭蛾发噶哈击喀垃妈拿哦啪期然撒塌挖昔压匝'],letters='ABCDEFGHJKLMNOPQRSTWXYZ';
+  for(let i=boundaries.length-1;i>=0;i--)if(alphaCollator.compare(first,boundaries[i])>=0)return letters[i];
+  return first;
+}
+function compareAlphaAsc(a,b){
+  const ta=String(a||'').trim(),tb=String(b||'').trim();
+  if(!!ta!==!!tb)return ta?-1:1;
+  return sortInitial(ta).localeCompare(sortInitial(tb),'en')||alphaCollator.compare(ta,tb);
+}
+function recordUpdatedAt(record){
+  const times=(record.history||[]).map(e=>e?.at).filter(Boolean);
+  if(!times.length)return record.createdAt||'';
+  return times.reduce((latest,cur)=>compareIsoAsc(cur,latest)>0?cur:latest,times[0]);
+}
+function recordSortText(record,typeFilter=''){
+  const matching=typeFilter?record.heads.filter(h=>recordType(h.data)===typeFilter):record.heads;
+  const active=matching.length?matching:record.heads;
+  return active[0]?.data?.text||record.rawText||'';
+}
 function compareMarkedSlotAsc(a,b,{untimedFirst=false}={}){
   const byDate=a.date.localeCompare(b.date);if(byDate)return byDate;
   if(a.time!==b.time){
@@ -49,7 +73,13 @@ function recordSortSlot(record,typeFilter='',ascending=false){
   slots.sort(ascending?(a,b)=>compareMarkedSlotAsc(a,b,{untimedFirst:false}):compareMarkedSlotDesc);
   return slots[0];
 }
-function sortRecordsForList(records,typeFilter=''){
+function sortRecordsForList(records,typeFilter='',sortMode='default'){
+  if(sortMode==='created-asc')return [...records].sort((a,b)=>compareIsoAsc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
+  if(sortMode==='created-desc')return [...records].sort((a,b)=>compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
+  if(sortMode==='updated-asc')return [...records].sort((a,b)=>compareIsoAsc(recordUpdatedAt(a),recordUpdatedAt(b))||compareIsoAsc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
+  if(sortMode==='updated-desc')return [...records].sort((a,b)=>compareIsoDesc(recordUpdatedAt(a),recordUpdatedAt(b))||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
+  if(sortMode==='alpha-asc')return [...records].sort((a,b)=>compareAlphaAsc(recordSortText(a,typeFilter),recordSortText(b,typeFilter))||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
+  if(sortMode==='alpha-desc')return [...records].sort((a,b)=>compareAlphaAsc(recordSortText(b,typeFilter),recordSortText(a,typeFilter))||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
   const ascending=typeFilter==='deadline';
   return records.map(record=>({record,slot:recordSortSlot(record,typeFilter,ascending)})).sort((a,b)=>{
     const bySlot=ascending?compareMarkedSlotAsc(a.slot,b.slot,{untimedFirst:false}):compareMarkedSlotDesc(a.slot,b.slot);
@@ -280,9 +310,30 @@ function projectGanttRows(projects,events,range){
 const PROJECT_TYPES=Object.freeze({life:'生活立德',brand:'做事立功：品牌打造',clients:'做事立功：客户运营',products:'做事立功：产服销售',investment:'做事立功：理财投资',voice:'发声立言'});
 function projectTypeLabel(p){return PROJECT_TYPES[p?.type]||'未设置类型';}
 function projectChoiceLabel(p,full=true){return `（${projectTypeLabel(p)}）`+(full?p.headings.join(' ／ '):p.headings[0]);}
-const projectCollator=new Intl.Collator('zh-CN-u-co-pinyin',{numeric:true,sensitivity:'base',ignorePunctuation:true});
-function projectInitial(title){const first=[...title].find(c=>/[\p{L}\p{N}]/u.test(c))||'';if(/^[a-z0-9]$/i.test(first))return first.toUpperCase();const boundaries=[...'阿芭擦搭蛾发噶哈击喀垃妈拿哦啪期然撒塌挖昔压匝'],letters='ABCDEFGHJKLMNOPQRSTWXYZ';for(let i=boundaries.length-1;i>=0;i--)if(projectCollator.compare(first,boundaries[i])>=0)return letters[i];return first;}
-function sortProjects(list){const order=Object.keys(PROJECT_TYPES);return [...list].sort((a,b)=>{const ai=order.indexOf(a.type),bi=order.indexOf(b.type),an=a.headings.join(''),bn=b.headings.join('');return (ai<0?6:ai)-(bi<0?6:bi)||projectInitial(an).localeCompare(projectInitial(bn),'en')||projectCollator.compare(an,bn)||a.id.localeCompare(b.id);});}
+function sortProjects(list){const order=Object.keys(PROJECT_TYPES);return [...list].sort((a,b)=>{const ai=order.indexOf(a.type),bi=order.indexOf(b.type),an=a.headings.join(''),bn=b.headings.join('');return (ai<0?6:ai)-(bi<0?6:bi)||compareAlphaAsc(an,bn)||a.id.localeCompare(b.id);});}
+function projectCreatedAt(p){
+ if(p?.createdAt&&Number.isFinite(Date.parse(p.createdAt)))return p.createdAt;
+ if(p?.sourceAsOf&&/^\d{4}-\d{2}-\d{2}$/.test(p.sourceAsOf))return p.sourceAsOf+'T00:00:00+08:00';
+ return '';
+}
+function projectUpdatedAt(p){
+ const created=projectCreatedAt(p),events=p?.logProject?.events||[];
+ let latest=created;
+ for(const e of events){
+  if(!e?.at||!Number.isFinite(Date.parse(e.at)))continue;
+  if(!latest||Date.parse(e.at)>Date.parse(latest))latest=e.at;
+ }
+ return latest;
+}
+function compareProjectTime(a,b,getter,descending=false){
+ const sa=getter(a),sb=getter(b),ta=Date.parse(sa||''),tb=Date.parse(sb||'');
+ const va=Number.isFinite(ta),vb=Number.isFinite(tb);
+ if(va!==vb)return va?-1:1;
+ if(va&&vb&&ta!==tb)return descending?tb-ta:ta-tb;
+ const la=a.sourceLeaf||0,lb=b.sourceLeaf||0;
+ if(la!==lb)return descending?lb-la:la-lb;
+ return a.id.localeCompare(b.id);
+}
 function sortProjectsByStartDate(list){
  return [...list].sort((a,b)=>{
   const as=a.period?.start||'',bs=b.period?.start||'';
@@ -290,6 +341,15 @@ function sortProjectsByStartDate(list){
   const byStart=bs.localeCompare(as);if(byStart)return byStart;
   return (a.sourceLeaf?0:1)-(b.sourceLeaf?0:1)||(a.sourceLeaf||0)-(b.sourceLeaf||0)||a.id.localeCompare(b.id);
  });
+}
+function sortProjectsForList(list,sortMode='default'){
+ if(sortMode==='created-asc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectCreatedAt,false));
+ if(sortMode==='created-desc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectCreatedAt,true));
+ if(sortMode==='updated-asc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectUpdatedAt,false)||compareProjectTime(a,b,projectCreatedAt,false));
+ if(sortMode==='updated-desc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectUpdatedAt,true)||compareProjectTime(a,b,projectCreatedAt,true));
+ if(sortMode==='alpha-asc')return [...list].sort((a,b)=>compareAlphaAsc(a.headings.join(''),b.headings.join(''))||a.id.localeCompare(b.id));
+ if(sortMode==='alpha-desc')return [...list].sort((a,b)=>compareAlphaAsc(b.headings.join(''),a.headings.join(''))||a.id.localeCompare(b.id));
+ return sortProjectsByStartDate(list);
 }
 function projectPickerChoices(projects,selection,mode='record'){
  const ids=selectedProjectIds(selection),selected=new Set(ids),entries=sortProjects(projects.filter(p=>mode==='deleted'||!p.archived||mode==='record'&&selected.has(p.id)||mode==='overview'&&projectHasConflict(p)));
