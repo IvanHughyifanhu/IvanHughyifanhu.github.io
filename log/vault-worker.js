@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "22b15a3c501449e9647d09729d09b635e26812d1", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "e3c61e6296e37549797c6ec4a55f7b881b4837e1", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -367,6 +367,301 @@ function mergeCloudSnapshots(local,remote){
   else if(remote.courses.courses.length&&canonical(courses)!==canonical(remote.courses))throw new Error('课表存在不同版本；现有数据未覆盖');
   return cloudSnapshot(mergeEvents(local.events,remote.events),projects,courses);
 }
+// Search the current immutable read model. A record/project id is one result,
+// regardless of affiliations, repeated matches or concurrent heads.
+function searchNormalize(value){return String(value??'').normalize('NFKC').toLowerCase();}
+function searchTerms(query){return [...new Set(searchNormalize(query).trim().slice(0,180).split(/\s+/u).filter(Boolean))];}
+function searchContains(fields,terms){const text=searchNormalize(fields.join('\n'));return terms.every(t=>text.includes(t));}
+function searchDateFields(date){return date?[date,date.replaceAll('-','.'),date.replaceAll('-','/'),date.split('-').map(Number).join('.')]:[];}
+function searchRecordFields(d){return [d.text,recordTypeLabel(d),...searchDateFields(d.date),isScheduledRecord(d)?calendarTimeLabel(recordCalendar(d)):'',isScheduledRecord(d)?recordCalendar(d).location||'':'',d.finance?moneyLabel(financeSignedMinor(d.finance),d.finance.direction):'',d.finance?(d.finance.direction==='income'?'收入':'支出'):'',d.finance?String(d.finance.amountMinor/100):'',d.archived?'已删除':''];}
+function searchProjectFields(d){return [...d.headings,projectTypeLabel(d),...searchDateFields(d.period?.start),...searchDateFields(d.period?.end),d.archived?'已删除':''];}
+function searchRanges(value,terms){
+ const original=String(value??'');let normalized='',offset=0;const starts=[],ends=[];
+ for(const c of original){const part=searchNormalize(c);for(let i=0;i<part.length;i++){starts.push(offset);ends.push(offset+c.length);}normalized+=part;offset+=c.length;}
+ const ranges=[];for(const term of terms){let start=0;while(term&&(start=normalized.indexOf(term,start))!==-1){ranges.push([starts[start],ends[start+term.length-1]]);start+=term.length;}}
+ ranges.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);const merged=[];for(const r of ranges){const last=merged.at(-1);if(last&&r[0]<last[1])last[1]=Math.max(last[1],r[1]);else merged.push(r);}
+ return merged;
+}
+function searchPassages(value,terms){
+ const text=String(value??''),ranges=searchRanges(text,terms),windows=[];
+ for(const [a,b] of ranges){const start=Math.max(0,a-55),end=Math.min(text.length,b+80),last=windows.at(-1);if(last&&start<=last[1]&&end-last[0]<=220)last[1]=Math.max(last[1],end);else windows.push([start,end]);}
+ if(!windows.length)windows.push([0,Math.min(text.length,160)]);
+ return {count:ranges.length,passages:windows.map(([a,b])=>{if(a>0&&/[\uDC00-\uDFFF]/.test(text[a]))a--;if(b<text.length&&/[\uDC00-\uDFFF]/.test(text[b]))b++;return (a?'…':'')+text.slice(a,b)+(b<text.length?'…':'');})};
+}
+function searchJournal(records,projects,query,{includeDeleted=false}={}){
+ const terms=searchTerms(query);if(!terms.length)return {terms,records:[],projects:[]};
+ const catalog=new Map(projects.map(p=>[p.id,p])),eligibleProjects=projects.filter(p=>includeDeleted||!p.archived||projectHeads(p).some(h=>!h.data.archived)),projectFields=new Map();
+ for(const p of eligibleProjects){const heads=projectHeads(p),data=heads.length?heads.map(h=>h.data).filter(d=>includeDeleted||!d.archived):[p];projectFields.set(p.id,data.flatMap(searchProjectFields));}
+ const linked=new Map(),recordResults=[];
+ for(const record of records){
+  const versions=record.heads.filter(h=>includeDeleted||!h.data.archived).map(h=>h.data);if(!versions.length)continue;
+  const heads=[];for(const d of versions){const ids=recordProjectIds(d),directFields=searchRecordFields(d),relations=ids.flatMap(id=>projectFields.get(id)||[]),direct=searchContains(directFields,terms),match=direct||searchContains([...directFields,...relations],terms);
+   const part={data:d,direct,match,...searchPassages(d.text,terms)};heads.push(part);
+   for(const id of ids){if(!projectFields.has(id))continue;let list=linked.get(id);if(!list){list=new Map();linked.set(id,list);}let entry=list.get(record.id);if(!entry){entry={id:record.id,conflict:record.conflict,heads:[]};list.set(record.id,entry);}entry.heads.push(part);}
+  }
+  const matched=heads.filter(x=>x.match);if(matched.length){const score=matched.some(x=>searchContains([x.data.text],terms))?3:matched.some(x=>x.direct)?2:1;recordResults.push({id:record.id,conflict:record.conflict,heads:matched,score,date:matched.map(x=>x.data.date).sort().at(-1)});}
+ }
+ const projectResults=[];
+ for(const p of eligibleProjects){const fields=projectFields.get(p.id)||[],own=searchContains(fields,terms),related=[...(linked.get(p.id)?.values()||[])],matches=related.flatMap(r=>{const heads=r.heads.filter(x=>x.direct||searchContains([...searchRecordFields(x.data),...fields],terms));return heads.length?[{...r,heads}]:[];});
+  if(!own&&!matches.length)continue;
+  const entries=own?related:matches;entries.sort((a,b)=>Number(b.heads.some(x=>x.direct))-Number(a.heads.some(x=>x.direct))||b.heads[0].data.date.localeCompare(a.heads[0].data.date)||a.id.localeCompare(b.id));
+  projectResults.push({id:p.id,project:p,own,linkedCount:related.length,matchedCount:matches.length,related:entries,score:searchContains(p.headings,terms)?3:own?2:1});
+ }
+ recordResults.sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.id.localeCompare(b.id));projectResults.sort((a,b)=>b.score-a.score||a.project.headings[0].localeCompare(b.project.headings[0],'zh-CN-u-co-pinyin')||a.id.localeCompare(b.id));
+ return {terms,records:recordResults,projects:projectResults};
+}
+
+const LOGIE_SCHEMA='log-logie-v1';
+const LOGIE_MODES=Object.freeze({
+  对话:'直接结合手账全库回答问题，清楚交代依据来源与范围；没有记录的事项如实说明，不编造日期、进度、回复或收支数字。',
+  工作:'按用户目标基于手账全库完成系统性整理、复盘、规划、跨项目对照或文稿起草。结构清晰、分节展开，逐项标注具体记录 [R数字] 与项目 [P数字]，明确区分已记录事实与建议推论，不虚构未发生的完成或获批状态。'
+});
+
+const FORBIDDEN_SECRET_KEYS=new Set(['token','apiKey','apikey','secret','authorization']);
+function assertNoSecrets(value){
+  if(!value||typeof value!=='object')return;
+  if(Array.isArray(value)){for(const item of value)assertNoSecrets(item);return;}
+  for(const [k,v] of Object.entries(value)){
+    if(FORBIDDEN_SECRET_KEYS.has(k))throw new Error('不允许同步API密钥');
+    assertNoSecrets(v);
+  }
+}
+
+function validateLogieState(value){
+  if(!value||value.schema!==LOGIE_SCHEMA||!Array.isArray(value.threads)||!Array.isArray(value.memories)||(value.runs!==undefined&&!Array.isArray(value.runs)))throw new Error('Logie同步数据格式无效');
+  assertNoSecrets(value);
+  for(const t of value.threads){
+    if(!t||typeof t.id!=='string'||!t.id||typeof t.updatedAt!=='string')throw new Error('Logie对话记录格式无效');
+    if(!t.deleted&&!Array.isArray(t.messages))throw new Error('Logie对话消息无效');
+  }
+  for(const m of value.memories){
+    if(!m||typeof m.id!=='string'||!m.id||typeof m.updatedAt!=='string')throw new Error('Logie记忆格式无效');
+  }
+  for(const r of value.runs||[]){
+    if(!r||typeof r.id!=='string'||!r.id||!Array.isArray(r.segments)||!Array.isArray(r.usageEvents))throw new Error('Logie运行记录格式无效');
+  }
+  return {schema:LOGIE_SCHEMA,threads:value.threads,memories:value.memories,runs:value.runs||[]};
+}
+
+function emptyLogieState(){return {schema:LOGIE_SCHEMA,threads:[],memories:[],runs:[]};}
+
+function mergeItemsByUpdatedAt(a=[],b=[]){
+  const map=new Map();
+  for(const item of [...a,...b]){
+    const prev=map.get(item.id);
+    if(!prev||(item.updatedAt||'')>(prev.updatedAt||'')||((item.updatedAt||'')===(prev.updatedAt||'')&&!!item.deleted&&!prev.deleted)){
+      map.set(item.id,item);
+    }
+  }
+  return [...map.values()].sort((x,y)=>(y.updatedAt||'').localeCompare(x.updatedAt||'')||x.id.localeCompare(y.id));
+}
+
+function mergeLogieState(local,remote){
+  const a=validateLogieState(local||emptyLogieState()),b=validateLogieState(remote||emptyLogieState());
+  const runsMap=new Map();
+  for(const r of [...a.runs,...b.runs]){
+    const prev=runsMap.get(r.id);
+    if(!prev||(r.lastHeartbeat||'')>=(prev.lastHeartbeat||''))runsMap.set(r.id,r);
+  }
+  return {
+    schema:LOGIE_SCHEMA,
+    threads:mergeItemsByUpdatedAt(a.threads,b.threads),
+    memories:mergeItemsByUpdatedAt(a.memories,b.memories),
+    runs:[...runsMap.values()].sort((x,y)=>(x.lastHeartbeat||'').localeCompare(y.lastHeartbeat||'')||x.id.localeCompare(y.id))
+  };
+}
+
+function parseProviderUsage(provider,data){
+  if(!data||typeof data!=='object')return null;
+  if(provider==='google'&&data.usageMetadata&&typeof data.usageMetadata==='object'){
+    const u=data.usageMetadata;
+    const inputTokens=Math.max(0,Number(u.promptTokenCount||0));
+    const cachedInputTokens=Math.min(inputTokens,Math.max(0,Number(u.cachedContentTokenCount||0)));
+    const reasoningOutputTokens=Math.max(0,Number(u.thoughtsTokenCount||0));
+    const cand=Math.max(0,Number(u.candidatesTokenCount||0));
+    const totalRaw=Math.max(0,Number(u.totalTokenCount||0));
+    // Gemini reports candidatesTokenCount separately from thoughtsTokenCount in v1beta.
+    const outputTokens=totalRaw>=inputTokens+cand+reasoningOutputTokens?cand+reasoningOutputTokens:Math.max(cand,totalRaw-inputTokens);
+    const totalTokens=Math.max(totalRaw,inputTokens+outputTokens);
+    if(!totalTokens)return null;
+    return {inputTokens,cachedInputTokens,outputTokens,reasoningOutputTokens,totalTokens};
+  }
+  if(provider==='anthropic'&&data.usage&&typeof data.usage==='object'){
+    const u=data.usage;
+    const uncached=Math.max(0,Number(u.input_tokens||0));
+    const cachedInputTokens=Math.max(0,Number(u.cache_read_input_tokens||0));
+    const cacheWrite=Math.max(0,Number(u.cache_creation_input_tokens||0));
+    const inputTokens=uncached+cachedInputTokens+cacheWrite;
+    const outputTokens=Math.max(0,Number(u.output_tokens||0));
+    const totalTokens=inputTokens+outputTokens;
+    if(!totalTokens)return null;
+    return {inputTokens,cachedInputTokens,outputTokens,reasoningOutputTokens:0,totalTokens};
+  }
+  if(data.usage&&typeof data.usage==='object'){
+    const u=data.usage;
+    const inputTokens=Math.max(0,Number(u.prompt_tokens||u.input_tokens||0));
+    const cachedInputTokens=Math.min(inputTokens,Math.max(0,Number(u.prompt_tokens_details?.cached_tokens||u.prompt_cache_hit_tokens||0)));
+    const outputTokens=Math.max(0,Number(u.completion_tokens||u.output_tokens||0));
+    const reasoningOutputTokens=Math.min(outputTokens,Math.max(0,Number(u.completion_tokens_details?.reasoning_tokens||0)));
+    const totalTokens=Math.max(Number(u.total_tokens||0),inputTokens+outputTokens);
+    if(!totalTokens)return null;
+    return {inputTokens,cachedInputTokens,outputTokens,reasoningOutputTokens,totalTokens};
+  }
+  return null;
+}
+
+function buildLogieRunEntry({id,threadId,name='Logie',provider='openai',model='',startAt,endAt,usage}){
+  const start=new Date(startAt).toISOString(),end=new Date(endAt).toISOString();
+  const segments=Date.parse(end)>Date.parse(start)?[{start,end}]:[];
+  const usageEvents=usage&&usage.totalTokens>0?[{id:'logie:'+id,at:end,inputTokens:usage.inputTokens,cachedInputTokens:usage.cachedInputTokens,outputTokens:usage.outputTokens,reasoningOutputTokens:usage.reasoningOutputTokens,totalTokens:usage.totalTokens,basis:'provider_usage'}]:[];
+  return {
+    id:'logie:'+id,
+    threadId:'logie:'+(threadId||id),
+    turnId:id,
+    name:String(name||'Logie').slice(0,80),
+    source:'logie',
+    sourceKind:'task',
+    projectId:'',
+    model:String(model||'').slice(0,120),
+    provider:String(provider||'').slice(0,60),
+    segments,
+    usageEvents,
+    state:'complete',
+    lastHeartbeat:end,
+    timingBasis:'task_log',
+    usageMode:usageEvents.length?'reported':'unreported'
+  };
+}
+
+function shanghaiDateOf(iso){
+  const t=Date.parse(iso);if(!Number.isFinite(t))return '';
+  return new Date(t+28800000).toISOString().slice(0,10);
+}
+
+function recordCompactSummary(r,projectMap){
+  const heads=r.heads.filter(h=>!h.data.archived);
+  const d=(heads[0]||r.heads[0]).data;
+  const type=recordType(d),cal=isScheduledRecord(d)?recordCalendar(d):null;
+  const pNames=recordProjectIds(d).map(id=>projectMap.get(id)?.headings?.join(' ／ ')||id);
+  const money=d.finance?`${d.finance.direction==='income'?'收入':'支出'}${moneyLabel(financeSignedMinor(d.finance),d.finance.direction)}元`:'';
+  const text=r.conflict?r.heads.map((h,i)=>`[分歧${i+1}] ${h.data.text}`).join(' | '):d.text;
+  return {
+    recordId:r.id,
+    date:d.date,
+    type:recordTypeLabel(d),
+    time:cal?.time?calendarTimeLabel(cal):'',
+    location:cal?.location||'',
+    finance:money,
+    projects:pNames,
+    conflict:!!r.conflict,
+    text:text.slice(0,900)
+  };
+}
+
+function retrieveLogieContext({records,projects,events=[],today='',query='',phrases=[],mode='对话',runsSummary=null}){
+  const activeProjects=sortProjectsByStartDate(projects.filter(p=>!p.archived));
+  const projectMap=new Map(projects.map(p=>[p.id,p]));
+  const activeRecords=records.filter(r=>r.conflict?r.heads.some(h=>!h.data.archived):!r.data.archived);
+
+  const terms=[...new Set([...searchTerms(query),...phrases.flatMap(searchTerms)])].slice(0,16);
+  const queryDates=[...new Set((String(query)+' '+phrases.join(' ')).match(/20\d{2}[-./]\d{1,2}(?:[-./]\d{1,2})?/g)||[])].map(s=>s.replace(/[./]/g,'-').replace(/-(\d)(?=-|$)/g,'-0$1'));
+
+  const typeCounts={};
+  for(const r of activeRecords){
+    const d=(r.data||r.heads[0].data),label=recordTypeLabel(d);
+    typeCounts[label]=(typeCounts[label]||0)+1;
+  }
+
+  // Score projects
+  const scoredProjects=activeProjects.map(p=>{
+    const hay=searchNormalize([...p.headings,projectTypeLabel(p),p.period?.start||'',p.period?.end||''].join('\n'));
+    let score=0;
+    for(const t of terms)if(hay.includes(t))score+=4;
+    return {project:p,score};
+  });
+  const matchedProjects=scoredProjects.filter(x=>x.score>0).sort((a,b)=>b.score-a.score);
+  const matchedProjectIds=new Set(matchedProjects.map(x=>x.project.id));
+
+  // Score records across the entire active library
+  const scoredRecords=activeRecords.map(r=>{
+    const heads=r.heads.filter(h=>!h.data.archived);
+    const d=(heads[0]||r.heads[0]).data;
+    const pids=recordProjectIds(d);
+    const pText=pids.map(id=>projectMap.get(id)?.headings?.join(' ')||'').join(' ');
+    const hay=searchNormalize([d.text,recordTypeLabel(d),d.date,d.date.replaceAll('-','.'),pText,isScheduledRecord(d)?recordCalendar(d).location||'':'',d.finance?(d.finance.direction==='income'?'收入':'支出')+' '+(d.finance.amountMinor/100):''].join('\n'));
+    let score=0;
+    for(const t of terms)if(hay.includes(t))score+=5;
+    if(pids.some(id=>matchedProjectIds.has(id)))score+=6;
+    if(queryDates.some(qd=>d.date.startsWith(qd)))score+=8;
+    if(today&&d.date===today)score+=1;
+    return {record:r,score,date:d.date,type:recordType(d)};
+  });
+
+  const deep=mode==='工作';
+  const directHits=scoredRecords.filter(x=>x.score>=4).sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.record.id.localeCompare(b.record.id));
+  const limit=deep?120:28;
+
+  // Always include upcoming DDLs and recent records if few direct hits or broad question
+  const upcomingDdls=sortRecordsForList(activeRecords.filter(r=>recordType(r.data||r.heads[0].data)==='deadline'&&(!today||(r.data||r.heads[0].data).date>=today)),'deadline').slice(0,deep?24:10);
+  const recentRecords=sortRecordsForList(activeRecords,'').slice(0,deep?30:12);
+
+  const chosenRecords=[];
+  const seenRec=new Set();
+  const addRec=(r)=>{if(seenRec.has(r.id)||chosenRecords.length>=limit)return;seenRec.add(r.id);chosenRecords.push(r);};
+  for(const x of directHits)addRec(x.record);
+  for(const r of upcomingDdls)addRec(r);
+  for(const r of recentRecords)addRec(r);
+
+  // Build project citations: matched projects first, plus projects linked to chosen records, plus all active projects in directory
+  const chosenProjects=[];
+  const seenProj=new Set();
+  const addProj=(p)=>{if(!p||seenProj.has(p.id))return;seenProj.add(p.id);chosenProjects.push(p);};
+  for(const x of matchedProjects)addProj(x.project);
+  for(const r of chosenRecords)for(const pid of recordProjectIds(r.data||r.heads[0].data))addProj(projectMap.get(pid));
+  for(const p of activeProjects)addProj(p);
+
+  const projectRefs=chosenProjects.map((p,i)=>({
+    ref:'P'+(i+1),
+    id:p.id,
+    title:p.headings.join(' ／ '),
+    type:projectTypeLabel(p),
+    period:p.period?`${p.period.start}–${p.period.end}`:'未设日期',
+    finance:events.length?(() => {const f=summarizeFinance(events,{start:'0001-01-01',end:'9999-12-31'},p.id);return f.incomeMinor||f.expenseMinor?{income:moneyLabel(f.incomeMinor,'income'),expense:moneyLabel(-f.expenseMinor,'expense'),net:moneyLabel(f.netMinor)}:null;})():null
+  }));
+
+  const recordRefs=chosenRecords.map((r,i)=>({ref:'R'+(i+1),...recordCompactSummary(r,projectMap)}));
+
+  const totalFinance=events.length?summarizeFinance(events,{start:'0001-01-01',end:'9999-12-31'}):null;
+  const overview={
+    today,
+    totalActiveRecords:activeRecords.length,
+    recordsByType:typeCounts,
+    totalActiveProjects:activeProjects.length,
+    financeAll:totalFinance?{income:moneyLabel(totalFinance.incomeMinor,'income')+'元',expense:moneyLabel(-totalFinance.expenseMinor,'expense')+'元',net:moneyLabel(totalFinance.netMinor)+'元'}:null,
+    runs:runsSummary||null
+  };
+
+  return {
+    overview,
+    records:recordRefs,
+    projects:projectRefs,
+    coverage:{
+      totalRecords:activeRecords.length,
+      totalProjects:activeProjects.length,
+      matchedRecords:directHits.length,
+      matchedProjects:matchedProjects.length,
+      includedRecords:recordRefs.length,
+      mode
+    }
+  };
+}
+
+function limitLogieCitations(text,allowedRecords,allowedProjects){
+  return String(text||'').replace(/\[(R\d+|P\d+)\]/g,(match,id)=>{
+    if(id.startsWith('R'))return allowedRecords.has(id)?match:'〔引文编号待核〕';
+    return allowedProjects.has(id)?match:'〔项目编号待核〕';
+  });
+}
 function runDayNeedsRefresh({date,today,hasData,lastRead=0,now=Date.now(),version='',cachedVersion=''}){return !hasData||date===today||(!!version&&version!==cachedVersion)||(!version&&now-lastRead>21600000);}
 function readRunDay(value){
  if(value?.schema!=='log-runs-v1'||!/^\d{4}-\d{2}-\d{2}$/.test(value.date||'')||!Array.isArray(value.runs)||value.runs.length>100000)throw new Error('运行日志格式无效');
@@ -404,7 +699,7 @@ const base=new URL(CONFIG.basePath,self.location.origin),repo='repos/'+CONFIG.ow
 const publicFiles=new Set(["vault-worker.js", "manifest.webmanifest", "favicon.ico", "apple-touch-icon.png", "icons/icon.svg", "icons/wordmark.svg", "icons/favicon-32.png", "icons/apple-touch-icon-167.png", "icons/apple-touch-icon-152.png", "icons/app-192.png", "icons/app-512.png", "icons/maskable-512.png", "access/login.html", "access/github-callback.html", "access/login.css", "access/config.js", "access/session.js", "access/protect.js", "access/login.js", "access/wordmark.svg"].map(p=>new URL(p,base).pathname));
 const encoder=new TextEncoder(),decoder=new TextDecoder('utf-8',{fatal:true});
 const forcedHeaders={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
-const pagePolicy="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-src blob:; frame-ancestors 'none'";
+const pagePolicy="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.openai.com https://generativelanguage.googleapis.com https://api.anthropic.com https://api.x.ai https://api.deepseek.com https://api.moonshot.cn https://open.bigmodel.cn https://api.minimaxi.com https://api.minimax.io; base-uri 'none'; object-src 'none'; frame-src blob:; frame-ancestors 'none'";
 const b64=bytes=>{const value=new Uint8Array(bytes),parts=[];for(let at=0;at<value.length;at+=16384)parts.push(String.fromCharCode(...value.subarray(at,at+16384)));return btoa(parts.join(''));};
 const unb64=value=>Uint8Array.from(atob(value.replaceAll('-','+').replaceAll('_','/')),s=>s.charCodeAt(0));
 const dbPromise=new Promise((resolve,reject)=>{const r=indexedDB.open('log-github-access-v1',1);r.onupgradeneeded=()=>r.result.createObjectStore('session');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error);});
@@ -422,7 +717,7 @@ async function forget(){generation++;state=null;manifestPromise=null;await db('d
 async function session(){if(state===undefined){const before=generation,stored=await db('get');if(before===generation&&state===undefined)state=stored||null;}if(state&&(state.auth!=='github-oauth-v1'||state.expires<=Date.now()))await forget();return state;}
 async function github(path,token,{raw=false,method='GET',body}={}){
  const response=await fetch('https://api.github.com/'+path,{method,headers:{Authorization:'Bearer '+token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(20000)});
- if(!response.ok){const err=new Error(response.status===401?'GitHub 登入已失效，请重新登入。':response.status===403||response.status===404?'log 私有仓库尚未授权读写，请检查 GitHub App 的安装范围。':'GitHub 暂时无法连接，本机记录已保留。');err.status=response.status;throw err;}
+ if(!response.ok){const err=new Error(response.status===401?'GitHub登入已失效，请重新登入。':response.status===403||response.status===404?'log私有仓库尚未授权读写，请检查GitHub App的安装范围。':'GitHub暂时无法连接，本机记录已保留。');err.status=response.status;throw err;}
  return raw?response.arrayBuffer():response.json();
 }
 const vaultPath=name=>repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.revision);
@@ -451,10 +746,10 @@ async function verifyWrite(active){
  throw new Error('其他设备正在同步，请稍后连接。');
 }
 async function signIn(token,expiresIn){
- if(typeof token!=='string'||!/^ghu_[A-Za-z0-9_]{24,255}$/.test(token)||!Number.isSafeInteger(expiresIn)||expiresIn<60||expiresIn>28800)throw new Error('GitHub 登入授权无效，请重新登入。');
+ if(typeof token!=='string'||!/^ghu_[A-Za-z0-9_]{24,255}$/.test(token)||!Number.isSafeInteger(expiresIn)||expiresIn<60||expiresIn>28800)throw new Error('GitHub登入授权无效，请重新登入。');
  if(!CONFIG.revision||CONFIG.authMode!=='github-oauth-v1')throw new Error('应用尚未发布。');
  const before=generation,profile=await github('user',token);
- if(profile.id!==CONFIG.ownerId||profile.login!==CONFIG.owner)throw new Error('此账号没有 log 访问权限。');
+ if(profile.id!==CONFIG.ownerId||profile.login!==CONFIG.owner)throw new Error('此账号没有log访问权限。');
  const repository=await github(repo,token);if(!repository.private||repository.id!==CONFIG.repositoryId||repository.owner?.id!==CONFIG.ownerId)throw new Error('必须使用本人拥有的私有仓库。');
  const key=await readingKey(token),next={auth:'github-oauth-v1',username:CONFIG.owner,token,key,expires:Date.now()+(expiresIn-30)*1000,csrf:crypto.randomUUID()};
  const files=await manifest(next);await verifyWrite(next);if(before!==generation)throw new Error('连接状态已变化，请重试。');
@@ -509,6 +804,33 @@ async function loadRunFeed(active,name,version){
   return JSON.parse(decoder.decode(await inflate(await decrypt(active.key,await saved.arrayBuffer(),'runs'))));
  }
 }
+async function loadLogie(active){
+ try{
+  const file=await github(repo+'/contents/data/logie.bin?ref='+encodeURIComponent(CONFIG.branch),active.token);
+  if(!/^[a-f0-9]{40}$/.test(file.sha||'')||file.size>16*1024*1024)throw new Error('Logie云端数据格式无效。');
+  let bytes;
+  if(file.encoding==='base64'&&typeof file.content==='string')bytes=unb64(file.content.replace(/\s/g,''));
+  else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  else throw new Error('Logie云端数据格式有误。');
+  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  return{sha:file.sha,state:validateLogieState(JSON.parse(decoder.decode(await inflate(await decrypt(active.key,bytes,'logie')))))};
+ }catch(error){if(error.status===404)return{sha:null,state:emptyLogieState()};throw error;}
+}
+async function mergeAndSaveLogie(incoming,active,change){
+ validateLogieState(incoming);
+ for(let attempt=0;attempt<4;attempt++){
+  const remote=await loadLogie(active),merged=mergeLogieState(incoming,remote.state);
+  if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，Logie记录留在本机。');
+  if(remote.sha&&stableEventJSON(merged)===stableEventJSON(remote.state))return merged;
+  const clear=encoder.encode(JSON.stringify(merged));if(clear.length>15*1024*1024)throw new Error('Logie数据超过单次同步容量。');
+  const compressed=await new Response(new Blob([clear]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  const packet=await encrypt(active.key,compressed,'logie');
+  if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，Logie记录留在本机。');
+  try{await github(repo+'/contents/data/logie.bin',active.token,{method:'PUT',body:{message:'log: sync logie assistant '+new Date().toISOString(),content:b64(packet),...(remote.sha?{sha:remote.sha}:{}),branch:CONFIG.branch}});return merged;}
+  catch(error){if(error.status!==409&&error.status!==422)throw error;}
+ }
+ throw new Error('其他设备正在同步Logie，本机对话已保留，请稍后重试。');
+}
 async function saveMonthlyExport(value,active,change){
  const item=await validateMonthlyExport(value),name='data/exports/'+item.month+'/'+item.sourceHash+'.bin',aad='monthly:'+item.month+':'+item.sourceHash;
  try{await github(repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.branch),active.token);return {saved:true,sourceHash:item.sourceHash};}catch(error){if(error.status!==404)throw error;}
@@ -540,6 +862,13 @@ async function apiRequest(event,path){
    if(Number(request.headers.get('Content-Length'))>30*1024*1024)return json({error:'月度存档超过单次容量'},413);
    const text=await request.text();if(encoder.encode(text).length>30*1024*1024)return json({error:'月度存档超过单次容量'},413);
    const incoming=JSON.parse(text),job=writeQueue.then(()=>saveMonthlyExport(incoming,active,change));writeQueue=job.catch(()=>{});return json(await job);
+  }
+  if(path==='api/logie'&&request.method==='GET'){const remote=await loadLogie(active);if(change!==generation)return json({error:'请重新登入。'},401);return json(remote.state);}
+  if(path==='api/logie'&&request.method==='POST'){
+   const size=Number(request.headers.get('Content-Length'));if(size>15*1024*1024)return json({error:'Logie同步超过单次容量。'},413);
+   const text=await request.text();if(encoder.encode(text).length>15*1024*1024)return json({error:'Logie同步超过单次容量。'},413);
+   const incoming=validateLogieState(JSON.parse(text));
+   const job=writeQueue.then(()=>mergeAndSaveLogie(incoming,active,change));writeQueue=job.catch(()=>{});return json(await job);
   }
   if(path==='api/snapshot'&&request.method==='GET'){const remote=await loadSnapshot(active);if(change!==generation)return json({error:'请重新登入。'},401);return json(remote.snapshot);}
   if(path==='api/snapshot'&&request.method==='POST'){
