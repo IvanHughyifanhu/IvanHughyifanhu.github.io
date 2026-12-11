@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "839991f7d65d5d591e5fd08c90e6dde843ff7d55", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "444280a3a0de570a1b1ffd529c5cc577f32653ef", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -307,10 +307,12 @@ function projectGanttRows(projects,events,range){
   });
 }
 
-const PROJECT_TYPES=Object.freeze({life:'生活立德',brand:'做事立功：品牌打造',clients:'做事立功：客户运营',products:'做事立功：产服销售',investment:'做事立功：理财投资',voice:'发声立言'});
-function projectTypeLabel(p){return PROJECT_TYPES[p?.type]||'未设置类型';}
+const PROJECT_TYPES=Object.freeze({life:'生活立德',work:'做事立功',voice:'发声立言'});
+const LEGACY_WORK_PROJECT_TYPES=Object.freeze(['brand','clients','products','investment']);
+function projectType(p){const raw=typeof p==='string'?p:p?.type;return LEGACY_WORK_PROJECT_TYPES.includes(raw)?'work':raw||'';}
+function projectTypeLabel(p){return PROJECT_TYPES[projectType(p)]||'未设置类型';}
 function projectChoiceLabel(p,full=true){return `（${projectTypeLabel(p)}）`+(full?p.headings.join(' ／ '):p.headings[0]);}
-function sortProjects(list){const order=Object.keys(PROJECT_TYPES);return [...list].sort((a,b)=>{const ai=order.indexOf(a.type),bi=order.indexOf(b.type),an=a.headings.join(''),bn=b.headings.join('');return (ai<0?6:ai)-(bi<0?6:bi)||compareAlphaAsc(an,bn)||a.id.localeCompare(b.id);});}
+function sortProjects(list){const order=Object.keys(PROJECT_TYPES);return [...list].sort((a,b)=>{const ai=order.indexOf(projectType(a)),bi=order.indexOf(projectType(b)),an=a.headings.join(''),bn=b.headings.join('');return (ai<0?order.length:ai)-(bi<0?order.length:bi)||compareAlphaAsc(an,bn)||a.id.localeCompare(b.id);});}
 function projectCreatedAt(p){
  if(p?.createdAt&&Number.isFinite(Date.parse(p.createdAt)))return p.createdAt;
  if(p?.sourceAsOf&&/^\d{4}-\d{2}-\d{2}$/.test(p.sourceAsOf))return p.sourceAsOf+'T00:00:00+08:00';
@@ -364,7 +366,7 @@ function projectMatchesRange(p,range,records=[]){
 function projectData(p){return {headings:[...p.headings],period:p.period?{start:p.period.start,end:p.period.end}:null,archived:!!p.archived,...(p.type!==undefined?{type:p.type}:{})};}
 function validateProjectData(data){
  if(!data||!Array.isArray(data.headings)||!data.headings.length||data.headings.length>8||data.headings.some(h=>typeof h!=='string'||!h.trim()||h.length>300)||typeof data.archived!=='boolean')throw new Error('项目名称无效');
- if(data.type!==undefined&&data.type!==''&&!Object.hasOwn(PROJECT_TYPES,data.type))throw new Error('项目类型无效');
+ if(data.type!==undefined&&data.type!==''&&!Object.hasOwn(PROJECT_TYPES,data.type)&&!LEGACY_WORK_PROJECT_TYPES.includes(data.type))throw new Error('项目类型无效');
  if(data.period!==null){dayWindow(data.period?.start);dayWindow(data.period?.end);if(data.period.end<data.period.start)throw new Error('结束日期早于开始日期');}
  return data;
 }
