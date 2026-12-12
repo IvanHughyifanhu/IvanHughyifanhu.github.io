@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "e22e9554c049fc1107724dccde83c25d5df1d400", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "1e55b4f3f92125763a9dd5b4704ac8808728f7cb", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -80,7 +80,7 @@ function sortRecordsForList(records,typeFilter='',sortMode='default'){
   if(sortMode==='updated-desc')return [...records].sort((a,b)=>compareIsoDesc(recordUpdatedAt(a),recordUpdatedAt(b))||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
   if(sortMode==='alpha-asc')return [...records].sort((a,b)=>compareAlphaAsc(recordSortText(a,typeFilter),recordSortText(b,typeFilter))||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
   if(sortMode==='alpha-desc')return [...records].sort((a,b)=>compareAlphaAsc(recordSortText(b,typeFilter),recordSortText(a,typeFilter))||compareIsoDesc(a.createdAt,b.createdAt)||a.id.localeCompare(b.id));
-  const ascending=typeFilter==='deadline';
+  const ascending=sortMode==='time-asc'?true:sortMode==='time-desc'?false:typeFilter==='deadline';
   return records.map(record=>({record,slot:recordSortSlot(record,typeFilter,ascending)})).sort((a,b)=>{
     const bySlot=ascending?compareMarkedSlotAsc(a.slot,b.slot,{untimedFirst:false}):compareMarkedSlotDesc(a.slot,b.slot);
     if(bySlot)return bySlot;
@@ -336,22 +336,24 @@ function compareProjectTime(a,b,getter,descending=false){
  if(la!==lb)return descending?lb-la:la-lb;
  return a.id.localeCompare(b.id);
 }
-function sortProjectsByStartDate(list){
+function sortProjectsByStartDate(list,ascending=false){
  return [...list].sort((a,b)=>{
   const as=a.period?.start||'',bs=b.period?.start||'';
   if(!!as!==!!bs)return as?-1:1;
-  const byStart=bs.localeCompare(as);if(byStart)return byStart;
+  const byStart=ascending?as.localeCompare(bs):bs.localeCompare(as);if(byStart)return byStart;
   return (a.sourceLeaf?0:1)-(b.sourceLeaf?0:1)||(a.sourceLeaf||0)-(b.sourceLeaf||0)||a.id.localeCompare(b.id);
  });
 }
 function sortProjectsForList(list,sortMode='default'){
+ if(sortMode==='time-asc')return sortProjectsByStartDate(list,true);
+ if(sortMode==='time-desc')return sortProjectsByStartDate(list,false);
  if(sortMode==='created-asc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectCreatedAt,false));
  if(sortMode==='created-desc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectCreatedAt,true));
  if(sortMode==='updated-asc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectUpdatedAt,false)||compareProjectTime(a,b,projectCreatedAt,false));
  if(sortMode==='updated-desc')return [...list].sort((a,b)=>compareProjectTime(a,b,projectUpdatedAt,true)||compareProjectTime(a,b,projectCreatedAt,true));
  if(sortMode==='alpha-asc')return [...list].sort((a,b)=>compareAlphaAsc(a.headings.join(''),b.headings.join(''))||a.id.localeCompare(b.id));
  if(sortMode==='alpha-desc')return [...list].sort((a,b)=>compareAlphaAsc(b.headings.join(''),a.headings.join(''))||a.id.localeCompare(b.id));
- return sortProjectsByStartDate(list);
+ return sortProjectsByStartDate(list,false);
 }
 function projectPickerChoices(projects,selection,mode='record'){
  const ids=selectedProjectIds(selection),selected=new Set(ids),entries=sortProjects(projects.filter(p=>mode==='deleted'||!p.archived||mode==='record'&&selected.has(p.id)||mode==='overview'&&projectHasConflict(p)));
