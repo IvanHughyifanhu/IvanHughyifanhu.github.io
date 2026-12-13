@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "f43ec9ad014495da561950914b6ba59b01202c64", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "fb9a8761eaa4693aa692399afa0fa7a9d74676c5", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -122,6 +122,29 @@ function summarizeFinance(events,date,projectId=''){
     const f=r.data.finance;if(f.direction==='income')incomeMinor+=f.amountMinor;else expenseMinor+=f.amountMinor;
     if(!Number.isSafeInteger(incomeMinor)||!Number.isSafeInteger(expenseMinor))throw new Error('汇总金额超出可记账范围');
   }return {incomeMinor,expenseMinor,netMinor:incomeMinor-expenseMinor};
+}
+const WEEKDAY_EN=Object.freeze(['SUN','MON','TUE','WED','THU','FRI','SAT']);
+function weekdayEn(date){
+  const [t]=dayWindow(date);
+  return WEEKDAY_EN[new Date(t+8*3600000).getUTCDay()];
+}
+function formatDotDate(date){
+  if(!date||!/^\d{4}-\d{2}-\d{2}$/.test(date))return String(date||'');
+  return `${date.replaceAll('-','.')} ${weekdayEn(date)}`;
+}
+function formatShortDate(date){
+  if(!date||!/^\d{4}-\d{2}-\d{2}$/.test(date))return String(date||'');
+  return `${date.split('-').map(Number).join('.')} ${weekdayEn(date)}`;
+}
+function formatSlashDate(date){
+  if(!date||!/^\d{4}-\d{2}-\d{2}$/.test(date))return String(date||'');
+  return `${date.replaceAll('-','/')} ${weekdayEn(date)}`;
+}
+function formatDateRange(start,end,{pad=false,collapseSame=false}={}){
+  if(!start&&!end)return '未设日期';
+  const fmt=pad?formatDotDate:formatShortDate;
+  if(collapseSame&&start===end)return fmt(start);
+  return `${fmt(start)}–${fmt(end)}`;
 }
 function dayWindow(date) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('日期格式无效');
@@ -454,7 +477,7 @@ function mergeCloudSnapshots(local,remote){
 function searchNormalize(value){return String(value??'').normalize('NFKC').toLowerCase();}
 function searchTerms(query){return [...new Set(searchNormalize(query).trim().slice(0,180).split(/\s+/u).filter(Boolean))];}
 function searchContains(fields,terms){const text=searchNormalize(fields.join('\n'));return terms.every(t=>text.includes(t));}
-function searchDateFields(date){return date?[date,date.replaceAll('-','.'),date.replaceAll('-','/'),date.split('-').map(Number).join('.')]:[];}
+function searchDateFields(date){return date?[date,date.replaceAll('-','.'),date.replaceAll('-','/'),date.split('-').map(Number).join('.'),formatDotDate(date),formatShortDate(date),formatSlashDate(date)]:[];}
 function searchRecordFields(d){return [d.text,recordTypeLabel(d),...searchDateFields(d.date),isScheduledRecord(d)?calendarTimeLabel(recordCalendar(d)):'',isScheduledRecord(d)?recordCalendar(d).location||'':'',d.finance?moneyLabel(financeSignedMinor(d.finance),d.finance.direction):'',d.finance?(d.finance.direction==='income'?'收入':'支出'):'',d.finance?String(d.finance.amountMinor/100):'',d.archived?'已删除':''];}
 function searchProjectFields(d){return [...d.headings,projectTypeLabel(d),...searchDateFields(d.period?.start),...searchDateFields(d.period?.end),d.archived?'已删除':''];}
 function searchRanges(value,terms){
