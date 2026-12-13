@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "1e55b4f3f92125763a9dd5b4704ac8808728f7cb", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "f43ec9ad014495da561950914b6ba59b01202c64", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -358,6 +358,24 @@ function sortProjectsForList(list,sortMode='default'){
 function projectPickerChoices(projects,selection,mode='record'){
  const ids=selectedProjectIds(selection),selected=new Set(ids),entries=sortProjects(projects.filter(p=>mode==='deleted'||!p.archived||mode==='record'&&selected.has(p.id)||mode==='overview'&&projectHasConflict(p)));
  return {entries,ids:mode==='record'?ids:ids.filter(id=>entries.some(p=>p.id===id))};
+}
+function recordProjectTemplates(records,projects,{excludeRecordId=''}={}){
+ const activeProjects=new Set(projects.filter(p=>!p.archived).map(p=>p.id));
+ const out=[];
+ for(const r of records){
+  if(!r||r.id===excludeRecordId)continue;
+  const heads=(r.heads||[]).filter(h=>h?.data&&!h.data.archived);
+  if(!heads.length)continue;
+  const projectIds=[...new Set(heads.flatMap(h=>recordProjectIds(h.data)).filter(id=>activeProjects.has(id)))];
+  if(!projectIds.length)continue;
+  const d=heads[0].data;
+  out.push({recordId:r.id,date:d.date,typeLabel:recordTypeLabel(d),text:d.text,projectIds,createdAt:r.createdAt||'',updatedAt:recordUpdatedAt(r)});
+ }
+ return out.sort((a,b)=>{
+  const ta=Date.parse(a.updatedAt||''),tb=Date.parse(b.updatedAt||'');
+  if(Number.isFinite(ta)&&Number.isFinite(tb)&&ta!==tb)return tb-ta;
+  return String(b.updatedAt||'').localeCompare(String(a.updatedAt||''))||String(b.createdAt||'').localeCompare(String(a.createdAt||''))||a.recordId.localeCompare(b.recordId);
+ });
 }
 function projectMatchesRange(p,range,records=[]){
  if(range.start==='0001-01-01'&&range.end==='9999-12-31')return true;
