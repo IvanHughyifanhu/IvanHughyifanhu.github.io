@@ -7,3 +7,10 @@ button:hover:not(:disabled){background:#36342e}button:focus-visible{outline:2px 
 [role=status]{min-height:20px;line-height:1.6;margin:12px 0 0;font-size:15px;color:#6b665c;overflow-wrap:anywhere}
 @media(max-width:430px){.login-card{padding:32px 24px 21px}}
 @media(prefers-reduced-motion:reduce){button{transition:none}}
+html[data-theme="dark"],html[data-theme="dark"] body{color-scheme:dark;background:#18191b;color:#f2f1ed}
+html[data-theme="dark"] .login-card{background:#212326;border-color:#2b2e33;box-shadow:0 12px 36px #00000055}
+html[data-theme="dark"] .identity img{filter:invert(1) brightness(.95)}
+html[data-theme="dark"] button{background:#f2f1ed;color:#151618}
+html[data-theme="dark"] button:hover:not(:disabled){background:#dbd9d2}
+html[data-theme="dark"] button:focus-visible{outline-color:#a7acb5}
+html[data-theme="dark"] [role=status]{color:#a1a4ab}

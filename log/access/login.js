@@ -1,5 +1,6 @@
 (() => {
  'use strict';
+ try{if(localStorage.getItem('log:theme')==='dark'){document.documentElement.dataset.theme='dark';document.querySelector('meta[name="theme-color"]')?.setAttribute('content','#18191b');}}catch{}
  const config=window.LOG_ACCESS,base=new URL(config.basePath,location.origin),status=document.querySelector('main [role=status]'),button=document.querySelector('[data-github-login]');
  const callback=new URL('access/github-callback.html',base),stateKey='log:oauth-state:'+base.pathname;
  const configured=config.authMode==='github-oauth-v1'&&/^[a-f0-9]{40}$/.test(config.revision||'')&&!!config.relay;
