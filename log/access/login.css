@@ -1,9 +1,9 @@
-:root{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif;color:#202732;background:#f6f7fa;color-scheme:light}
-*{box-sizing:border-box}body{margin:0;min-height:100svh;display:grid;place-items:center;padding:max(24px,env(safe-area-inset-top)) 20px max(24px,env(safe-area-inset-bottom))}
-.login-card{width:min(100%,400px);padding:36px 28px 25px;border:1px solid #e1e5ef;border-radius:20px;background:#fff}
+:root{font-family:'Source Serif 4','Source Han Serif SC','思源宋体','Noto Serif CJK SC','Noto Serif SC','Songti SC','Hiragino Mincho ProN','STSong',ui-serif,Georgia,'Times New Roman',serif;color:#191815;background:#f3f0e7;color-scheme:light;font-optical-sizing:auto;-webkit-font-smoothing:antialiased}
+*{box-sizing:border-box}body{margin:0;min-height:100svh;display:grid;place-items:center;background:#f3f0e7;padding:max(24px,env(safe-area-inset-top)) 20px max(24px,env(safe-area-inset-bottom))}
+.login-card{width:min(100%,400px);padding:36px 28px 25px;border:1px solid #ded8c9;border-radius:20px;background:#faf8f2;box-shadow:0 8px 32px #1c18100d}
 .identity{width:88px;margin:0 auto 32px;display:grid;gap:12px}.app-icon{border-radius:19px}.identity h1{margin:0;line-height:0}.identity img{display:block;width:88px}
-button{display:block;width:100%;border:0;border-radius:8px;padding:12px 16px;background:#30384e;color:#fff;font:inherit;font-size:16px;font-weight:500;cursor:pointer;min-height:48px;transition:background .15s}
-button:hover:not(:disabled){background:#202732}button:focus-visible{outline:3px solid #8292b6;outline-offset:3px}button:disabled{opacity:.55;cursor:default}
-[role=status]{min-height:20px;line-height:20px;margin:12px 0 0;font-size:14px;color:#626a7d;overflow-wrap:anywhere}
+button{display:block;width:100%;border:0;border-radius:8px;padding:12px 16px;background:#1f1e1a;color:#faf8f2;font:inherit;font-size:17px;font-weight:500;cursor:pointer;min-height:48px;transition:background .15s}
+button:hover:not(:disabled){background:#36342e}button:focus-visible{outline:2px solid #8a7e68;outline-offset:3px}button:disabled{opacity:.55;cursor:default}
+[role=status]{min-height:20px;line-height:1.6;margin:12px 0 0;font-size:15px;color:#6b665c;overflow-wrap:anywhere}
 @media(max-width:430px){.login-card{padding:32px 24px 21px}}
 @media(prefers-reduced-motion:reduce){button{transition:none}}
