@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "af444903c24e5b575d9231b28557b3c4bfd01189", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "cc1648b24266634068c7085feb9b4bb0ad416e04", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -488,10 +488,14 @@ function searchRanges(value,terms){
  return merged;
 }
 function searchPassages(value,terms){
- const text=String(value??''),ranges=searchRanges(text,terms),windows=[];
- for(const [a,b] of ranges){const start=Math.max(0,a-55),end=Math.min(text.length,b+80),last=windows.at(-1);if(last&&start<=last[1]&&end-last[0]<=220)last[1]=Math.max(last[1],end);else windows.push([start,end]);}
- if(!windows.length)windows.push([0,Math.min(text.length,160)]);
- return {count:ranges.length,passages:windows.map(([a,b])=>{if(a>0&&/[\uDC00-\uDFFF]/.test(text[a]))a--;if(b<text.length&&/[\uDC00-\uDFFF]/.test(text[b]))b++;return (a?'…':'')+text.slice(a,b)+(b<text.length?'…':'');})};
+ const text=String(value??''),ranges=searchRanges(text,terms);
+ const clampRange=(a,b)=>{let start=Math.max(0,a),end=Math.min(text.length,b);if(start>0&&/[\uDC00-\uDFFF]/.test(text[start]))start--;if(end<text.length&&/[\uDC00-\uDFFF]/.test(text[end]))end++;return [start,end];};
+ const hits=ranges.map(([a,b],index)=>{
+  const [start,end]=clampRange(a-55,b+80),prefix=start?'…':'',suffix=end<text.length?'…':'',body=text.slice(start,end);
+  return {index,start,end,matchStart:a,matchEnd:b,bodyStart:a-start,bodyEnd:b-start,prefix,body,suffix,text:prefix+body+suffix};
+ });
+ const passages=hits.length?hits.map(h=>h.text):(()=>{const [start,end]=clampRange(0,160);return [(start?'…':'')+text.slice(start,end)+(end<text.length?'…':'')];})();
+ return {count:ranges.length,passages,hits};
 }
 function searchJournal(records,projects,query,{includeDeleted=false}={}){
  const terms=searchTerms(query);if(!terms.length)return {terms,records:[],projects:[]};
@@ -499,9 +503,9 @@ function searchJournal(records,projects,query,{includeDeleted=false}={}){
  for(const p of eligibleProjects){const heads=projectHeads(p),data=heads.length?heads.map(h=>h.data).filter(d=>includeDeleted||!d.archived):[p];projectFields.set(p.id,data.flatMap(searchProjectFields));}
  const linked=new Map(),recordResults=[];
  for(const record of records){
-  const versions=record.heads.filter(h=>includeDeleted||!h.data.archived).map(h=>h.data);if(!versions.length)continue;
-  const heads=[];for(const d of versions){const ids=recordProjectIds(d),directFields=searchRecordFields(d),relations=ids.flatMap(id=>projectFields.get(id)||[]),direct=searchContains(directFields,terms),match=direct||searchContains([...directFields,...relations],terms);
-   const part={data:d,direct,match,...searchPassages(d.text,terms)};heads.push(part);
+  const versions=record.heads.filter(h=>includeDeleted||!h.data.archived);if(!versions.length)continue;
+  const heads=[];for(const head of versions){const d=head.data,ids=recordProjectIds(d),directFields=searchRecordFields(d),relations=ids.flatMap(id=>projectFields.get(id)||[]),direct=searchContains(directFields,terms),match=direct||searchContains([...directFields,...relations],terms);
+   const part={headId:head.id||'',data:d,direct,match,...searchPassages(d.text,terms)};heads.push(part);
    for(const id of ids){if(!projectFields.has(id))continue;let list=linked.get(id);if(!list){list=new Map();linked.set(id,list);}let entry=list.get(record.id);if(!entry){entry={id:record.id,conflict:record.conflict,heads:[]};list.set(record.id,entry);}entry.heads.push(part);}
   }
   const matched=heads.filter(x=>x.match);if(matched.length){const score=matched.some(x=>searchContains([x.data.text],terms))?3:matched.some(x=>x.direct)?2:1;recordResults.push({id:record.id,conflict:record.conflict,heads:matched,score,date:matched.map(x=>x.data.date).sort().at(-1)});}
