@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "cc1648b24266634068c7085feb9b4bb0ad416e04", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
+const CONFIG={"owner": "IvanHughyifanhu", "ownerId": 199221372, "repository": "log-private", "branch": "main", "basePath": "/log/", "origin": "https://ivanhughyifanhu.github.io", "revision": "d47bf0930f1f50ab07e9d864c391eca4baacee2a", "authMode": "github-oauth-v1", "repositoryId": 1465610041, "clientId": "Iv23liGTfG85bzFWYTzV", "relay": "https://log-login-ivanhughyifanhu.netlify.app/.netlify/functions/github-login"};
 // Pure data rules used by the prototype and its tests.
 const SCHEMA = 'journal-events-v1';
 const DAY = 86400000;
@@ -472,19 +472,43 @@ function mergeCloudSnapshots(local,remote){
   else if(remote.courses.courses.length&&canonical(courses)!==canonical(remote.courses))throw new Error('课表存在不同版本；现有数据未覆盖');
   return cloudSnapshot(mergeEvents(local.events,remote.events),projects,courses);
 }
-// Search the current immutable read model. A record/project id is one result,
-// regardless of affiliations, repeated matches or concurrent heads.
+// Search the current immutable read model with an auto-cached inverted bigram/unigram index.
+// A record/project id is one result, regardless of affiliations, repeated matches or concurrent heads.
 function searchNormalize(value){return String(value??'').normalize('NFKC').toLowerCase();}
 function searchTerms(query){return [...new Set(searchNormalize(query).trim().slice(0,180).split(/\s+/u).filter(Boolean))];}
-function searchContains(fields,terms){const text=searchNormalize(fields.join('\n'));return terms.every(t=>text.includes(t));}
-function searchDateFields(date){return date?[date,date.replaceAll('-','.'),date.replaceAll('-','/'),date.split('-').map(Number).join('.'),formatDotDate(date),formatShortDate(date),formatSlashDate(date)]:[];}
+const _SEARCH_SLOW_RE=/[\u00df\u0130\u0300-\u036f\u2026\u2100-\u214f\u2460-\u24ff\u3200-\u33ff\ufb00-\ufb06]/;
+const _SEARCH_INDEX_CACHE=new WeakMap();
+const _SEARCH_DATE_CACHE=new Map();
+function searchContainsNorm(normText,terms){for(let i=0;i<terms.length;i++)if(!normText.includes(terms[i]))return false;return true;}
+function searchDateFields(date){
+ if(!date)return [];
+ let cached=_SEARCH_DATE_CACHE.get(date);
+ if(cached)return cached;
+ const dot=date.replaceAll('-','.'),slash=date.replaceAll('-','/'),short=date.split('-').map(Number).join('.'),wd=weekdayEn(date);
+ cached=wd?[date,dot,slash,short,dot+' '+wd,short+' '+wd,slash+' '+wd]:[date,dot,slash,short];
+ if(_SEARCH_DATE_CACHE.size>4000)_SEARCH_DATE_CACHE.clear();
+ _SEARCH_DATE_CACHE.set(date,cached);
+ return cached;
+}
 function searchRecordFields(d){return [d.text,recordTypeLabel(d),...searchDateFields(d.date),isScheduledRecord(d)?calendarTimeLabel(recordCalendar(d)):'',isScheduledRecord(d)?recordCalendar(d).location||'':'',d.finance?moneyLabel(financeSignedMinor(d.finance),d.finance.direction):'',d.finance?(d.finance.direction==='income'?'收入':'支出'):'',d.finance?String(d.finance.amountMinor/100):'',d.archived?'已删除':''];}
 function searchProjectFields(d){return [...d.headings,projectTypeLabel(d),...searchDateFields(d.period?.start),...searchDateFields(d.period?.end),d.archived?'已删除':''];}
 function searchRanges(value,terms){
- const original=String(value??'');let normalized='',offset=0;const starts=[],ends=[];
- for(const c of original){const part=searchNormalize(c);for(let i=0;i<part.length;i++){starts.push(offset);ends.push(offset+c.length);}normalized+=part;offset+=c.length;}
- const ranges=[];for(const term of terms){let start=0;while(term&&(start=normalized.indexOf(term,start))!==-1){ranges.push([starts[start],ends[start+term.length-1]]);start+=term.length;}}
- ranges.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);const merged=[];for(const r of ranges){const last=merged.at(-1);if(last&&r[0]<last[1])last[1]=Math.max(last[1],r[1]);else merged.push(r);}
+ const original=String(value??'');
+ if(!original||!Array.isArray(terms)||!terms.length)return [];
+ const fastNorm=searchNormalize(original);
+ let any=false;for(let i=0;i<terms.length;i++){if(terms[i]&&fastNorm.includes(terms[i])){any=true;break;}}
+ if(!any)return [];
+ const ranges=[];
+ if(fastNorm.length===original.length&&!_SEARCH_SLOW_RE.test(original)){
+  for(let i=0;i<terms.length;i++){const term=terms[i];if(!term)continue;let start=0;while((start=fastNorm.indexOf(term,start))!==-1){ranges.push([start,start+term.length]);start+=term.length;}}
+ }else{
+  let normalized='',offset=0;const starts=[],ends=[];
+  for(const c of original){const part=searchNormalize(c);for(let i=0;i<part.length;i++){starts.push(offset);ends.push(offset+c.length);}normalized+=part;offset+=c.length;}
+  for(let i=0;i<terms.length;i++){const term=terms[i];if(!term)continue;let start=0;while((start=normalized.indexOf(term,start))!==-1){ranges.push([starts[start],ends[start+term.length-1]]);start+=term.length;}}
+ }
+ if(ranges.length<=1)return ranges;
+ ranges.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);const merged=[ranges[0]];
+ for(let i=1;i<ranges.length;i++){const r=ranges[i],last=merged[merged.length-1];if(r[0]<last[1])last[1]=Math.max(last[1],r[1]);else merged.push(r);}
  return merged;
 }
 function searchPassages(value,terms){
@@ -497,33 +521,186 @@ function searchPassages(value,terms){
  const passages=hits.length?hits.map(h=>h.text):(()=>{const [start,end]=clampRange(0,160);return [(start?'…':'')+text.slice(start,end)+(end<text.length?'…':'')];})();
  return {count:ranges.length,passages,hits};
 }
+function _indexText(text,docId,bigrams,unigrams){
+ const seenBi=new Set(),seenUni=new Set(),len=text.length;
+ let prev=0;
+ for(let i=0;i<len;i++){
+  const ch=text.charCodeAt(i);
+  if(ch<=32){prev=0;continue;}
+  if(!seenUni.has(ch)){seenUni.add(ch);let list=unigrams.get(ch);if(!list){list=[];unigrams.set(ch,list);}list.push(docId);}
+  if(prev){
+   const bi=prev*65536+ch;
+   if(!seenBi.has(bi)){seenBi.add(bi);let list=bigrams.get(bi);if(!list){list=[];bigrams.set(bi,list);}list.push(docId);}
+  }
+  prev=ch;
+ }
+}
+function _intersectPostings(lists){
+ if(!lists.length)return null;
+ lists.sort((a,b)=>a.length-b.length);
+ let cur=lists[0];
+ for(let k=1;k<lists.length;k++){
+  const next=lists[k],out=[];let i=0,j=0;
+  while(i<cur.length&&j<next.length){const a=cur[i],b=next[j];if(a===b){out.push(a);i++;j++;}else if(a<b)i++;else j++;}
+  if(!out.length)return out;
+  cur=out;
+ }
+ return cur;
+}
+function _queryCandidates(terms,bigrams,unigrams){
+ const lists=[];
+ for(let t=0;t<terms.length;t++){
+  const term=terms[t],len=term.length;if(!len)continue;
+  if(len===1){const l=unigrams.get(term.charCodeAt(0));if(!l)return [];lists.push(l);continue;}
+  for(let i=0;i<len-1;i+=2){const l=bigrams.get(term.charCodeAt(i)*65536+term.charCodeAt(i+1));if(!l)return [];lists.push(l);}
+  if(len%2===1){const l=bigrams.get(term.charCodeAt(len-2)*65536+term.charCodeAt(len-1));if(!l)return [];lists.push(l);}
+ }
+ return _intersectPostings(lists);
+}
+function _projectsStamp(projects){
+ let s=projects.length+':';
+ for(let i=0;i<projects.length;i++){const p=projects[i];s+=p.id+'|'+(p.headings?p.headings.join('\x1f'):'')+'|'+(p.type||'')+'|'+(p.archived?1:0)+'|'+(p.period?.start||'')+'-'+(p.period?.end||'')+';';}
+ return s;
+}
+function _recordsStamp(records){
+ let s=records.length+':';
+ for(let i=0;i<records.length;i++){const r=records[i];s+=r.id+':'+(r.heads?.length||0)+':'+(r.heads?.[0]?.id||'')+';';}
+ return s;
+}
+function buildSearchIndex(records,projects){
+ const rStamp=_recordsStamp(records),pStamp=_projectsStamp(projects);
+ let byProjects=_SEARCH_INDEX_CACHE.get(records);
+ if(byProjects){const cached=byProjects.get(projects);if(cached&&cached.rStamp===rStamp&&cached.pStamp===pStamp)return cached;}
+ const projActiveFields=new Map(),projAllFields=new Map(),projDocs=[];
+ for(const p of projects){
+  const heads=projectHeads(p);
+  const allData=heads.length?heads.map(h=>h.data):[p];
+  const activeData=allData.filter(d=>!d.archived);
+  const activeEligible=!p.archived||heads.some(h=>!h.data.archived);
+  const normHeadings=searchNormalize((p.headings||[]).join('\n'));
+  const normActive=activeEligible?searchNormalize(activeData.flatMap(searchProjectFields).join('\n')):'';
+  const normAll=searchNormalize(allData.flatMap(searchProjectFields).join('\n'));
+  if(activeEligible)projActiveFields.set(p.id,normActive);
+  projAllFields.set(p.id,normAll);
+  projDocs.push({project:p,activeEligible,normHeadings,normActive,normAll});
+ }
+ const recDocs=[],bigrams=new Map(),unigrams=new Map(),linkedActive=new Map(),linkedAll=new Map();
+ let textLenSum=0;
+ for(let rIdx=0;rIdx<records.length;rIdx++){
+  const record=records[rIdx];
+  for(let hIdx=0;hIdx<record.heads.length;hIdx++){
+   const head=record.heads[hIdx],d=head.data,ids=recordProjectIds(d);
+   const normText=searchNormalize(d.text);
+   const normDirect=searchNormalize(searchRecordFields(d).join('\n'));
+   let relActive='',relAll='';
+   for(const id of ids){
+    const fa=projActiveFields.get(id);if(fa)relActive+='\n'+fa;
+    const fall=projAllFields.get(id);if(fall)relAll+='\n'+fall;
+   }
+   const normActive=relActive?normDirect+relActive:normDirect;
+   const normAll=relAll?normDirect+relAll:normDirect;
+   const docId=recDocs.length;
+   recDocs.push({docId,rIdx,record,headId:head.id||'',data:d,archived:!!d.archived,ids,normText,normDirect,normActive,normAll});
+   textLenSum+=normText.length||1;
+   _indexText(normAll,docId,bigrams,unigrams);
+   for(const id of ids){
+    if(projAllFields.has(id)){let l=linkedAll.get(id);if(!l){l=[];linkedAll.set(id,l);}l.push(docId);}
+    if(!d.archived&&projActiveFields.has(id)){let l=linkedActive.get(id);if(!l){l=[];linkedActive.set(id,l);}l.push(docId);}
+   }
+  }
+ }
+ const avgTextLen=Math.max(40,textLenSum/Math.max(1,recDocs.length));
+ const index={rStamp,pStamp,projDocs,projActiveFields,projAllFields,recDocs,bigrams,unigrams,linkedActive,linkedAll,avgTextLen};
+ if(!byProjects){byProjects=new WeakMap();_SEARCH_INDEX_CACHE.set(records,byProjects);}
+ byProjects.set(projects,index);
+ return index;
+}
+function _countTermHits(normText,terms){
+ let total=0;
+ for(let i=0;i<terms.length;i++){const t=terms[i];if(!t)continue;let pos=0;while((pos=normText.indexOf(t,pos))!==-1){total++;pos+=t.length;}}
+ return total;
+}
 function searchJournal(records,projects,query,{includeDeleted=false}={}){
  const terms=searchTerms(query);if(!terms.length)return {terms,records:[],projects:[]};
- const catalog=new Map(projects.map(p=>[p.id,p])),eligibleProjects=projects.filter(p=>includeDeleted||!p.archived||projectHeads(p).some(h=>!h.data.archived)),projectFields=new Map();
- for(const p of eligibleProjects){const heads=projectHeads(p),data=heads.length?heads.map(h=>h.data).filter(d=>includeDeleted||!d.archived):[p];projectFields.set(p.id,data.flatMap(searchProjectFields));}
- const linked=new Map(),recordResults=[];
- for(const record of records){
-  const versions=record.heads.filter(h=>includeDeleted||!h.data.archived);if(!versions.length)continue;
-  const heads=[];for(const head of versions){const d=head.data,ids=recordProjectIds(d),directFields=searchRecordFields(d),relations=ids.flatMap(id=>projectFields.get(id)||[]),direct=searchContains(directFields,terms),match=direct||searchContains([...directFields,...relations],terms);
-   const part={headId:head.id||'',data:d,direct,match,...searchPassages(d.text,terms)};heads.push(part);
-   for(const id of ids){if(!projectFields.has(id))continue;let list=linked.get(id);if(!list){list=new Map();linked.set(id,list);}let entry=list.get(record.id);if(!entry){entry={id:record.id,conflict:record.conflict,heads:[]};list.set(record.id,entry);}entry.heads.push(part);}
+ const rawPhrase=searchNormalize(query).trim();
+ const index=buildSearchIndex(records,projects);
+ const candidateIds=_queryCandidates(terms,index.bigrams,index.unigrams);
+ const partCache=new Map();
+ const getPart=(doc,direct,match)=>{
+  let part=partCache.get(doc.docId);
+  if(!part){part={headId:doc.headId,data:doc.data,direct,match,...searchPassages(doc.data.text,terms)};partCache.set(doc.docId,part);}
+  return part;
+ };
+ const matchedByRecord=new Map(),matchedDocSet=new Set(),matchedProjectsByDoc=new Set();
+ if(candidateIds&&candidateIds.length){
+  for(let i=0;i<candidateIds.length;i++){
+   const doc=index.recDocs[candidateIds[i]];
+   if(!includeDeleted&&doc.archived)continue;
+   const fullHay=includeDeleted?doc.normAll:doc.normActive;
+   if(!searchContainsNorm(fullHay,terms))continue;
+   matchedDocSet.add(doc.docId);
+   for(let k=0;k<doc.ids.length;k++)matchedProjectsByDoc.add(doc.ids[k]);
+   const direct=searchContainsNorm(doc.normDirect,terms);
+   const allInBody=direct&&searchContainsNorm(doc.normText,terms);
+   const tf=allInBody?_countTermHits(doc.normText,terms):0;
+   const bm25=tf?(tf*2.2)/(tf+1.2*(0.3+0.7*(doc.normText.length/index.avgTextLen))):0;
+   const exactBonus=allInBody&&terms.length>1&&rawPhrase&&doc.normText.includes(rawPhrase)?4:0;
+   const headScore=allInBody?(30+exactBonus+bm25*4):direct?(20+bm25*2):10;
+   const part=getPart(doc,direct,true);
+   let rec=matchedByRecord.get(doc.record.id);
+   if(!rec){rec={id:doc.record.id,conflict:doc.record.conflict,heads:[],score:headScore,date:doc.data.date};matchedByRecord.set(doc.record.id,rec);}
+   rec.heads.push(part);
+   if(headScore>rec.score)rec.score=headScore;
+   if(doc.data.date>rec.date)rec.date=doc.data.date;
   }
-  const matched=heads.filter(x=>x.match);if(matched.length){const score=matched.some(x=>searchContains([x.data.text],terms))?3:matched.some(x=>x.direct)?2:1;recordResults.push({id:record.id,conflict:record.conflict,heads:matched,score,date:matched.map(x=>x.data.date).sort().at(-1)});}
  }
+ const recordResults=[...matchedByRecord.values()];
  const projectResults=[];
- for(const p of eligibleProjects){const fields=projectFields.get(p.id)||[],own=searchContains(fields,terms),related=[...(linked.get(p.id)?.values()||[])],matches=related.flatMap(r=>{const heads=r.heads.filter(x=>x.direct||searchContains([...searchRecordFields(x.data),...fields],terms));return heads.length?[{...r,heads}]:[];});
+ const linkedMap=includeDeleted?index.linkedAll:index.linkedActive;
+ for(let i=0;i<index.projDocs.length;i++){
+  const pd=index.projDocs[i];
+  if(!includeDeleted&&!pd.activeEligible)continue;
+  const p=pd.project,pFields=includeDeleted?pd.normAll:pd.normActive;
+  const own=searchContainsNorm(pFields,terms);
+  if(!own&&!matchedProjectsByDoc.has(p.id))continue;
+  const linkedDocIds=linkedMap.get(p.id)||[];
+  if(!own&&!linkedDocIds.length)continue;
+  const linkedRecordIds=new Set(),relatedMap=new Map(),matchesMap=new Map();
+  for(let j=0;j<linkedDocIds.length;j++){
+   const docId=linkedDocIds[j],doc=index.recDocs[docId];
+   if(!includeDeleted&&doc.archived)continue;
+   linkedRecordIds.add(doc.record.id);
+   if(!own&&!matchedDocSet.has(docId))continue;
+   const direct=matchedDocSet.has(docId)&&searchContainsNorm(doc.normDirect,terms);
+   const isMatch=matchedDocSet.has(docId)&&(direct||searchContainsNorm(doc.normDirect+'\n'+pFields,terms));
+   if(!own&&!isMatch)continue;
+   const part=getPart(doc,direct,isMatch);
+   let rEntry=relatedMap.get(doc.record.id);
+   if(!rEntry){rEntry={id:doc.record.id,conflict:doc.record.conflict,heads:[]};relatedMap.set(doc.record.id,rEntry);}
+   rEntry.heads.push(part);
+   if(isMatch){
+    let mEntry=matchesMap.get(doc.record.id);
+    if(!mEntry){mEntry={id:doc.record.id,conflict:doc.record.conflict,heads:[]};matchesMap.set(doc.record.id,mEntry);}
+    mEntry.heads.push(part);
+   }
+  }
+  const related=[...relatedMap.values()],matches=[...matchesMap.values()];
   if(!own&&!matches.length)continue;
-  const entries=own?related:matches;entries.sort((a,b)=>Number(b.heads.some(x=>x.direct))-Number(a.heads.some(x=>x.direct))||b.heads[0].data.date.localeCompare(a.heads[0].data.date)||a.id.localeCompare(b.id));
-  projectResults.push({id:p.id,project:p,own,linkedCount:related.length,matchedCount:matches.length,related:entries,score:searchContains(p.headings,terms)?3:own?2:1});
+  const entries=own?related:matches;
+  entries.sort((a,b)=>Number(b.heads.some(x=>x.direct))-Number(a.heads.some(x=>x.direct))||b.heads[0].data.date.localeCompare(a.heads[0].data.date)||a.id.localeCompare(b.id));
+  const headingMatch=searchContainsNorm(pd.normHeadings,terms);
+  const pScore=headingMatch?(30+(terms.length>1&&pd.normHeadings.includes(rawPhrase)?4:0)):own?20:10+Math.min(9,matches.length);
+  projectResults.push({id:p.id,project:p,own,linkedCount:linkedRecordIds.size,matchedCount:matches.length,related:entries,score:pScore});
  }
- recordResults.sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.id.localeCompare(b.id));projectResults.sort((a,b)=>b.score-a.score||a.project.headings[0].localeCompare(b.project.headings[0],'zh-CN-u-co-pinyin')||a.id.localeCompare(b.id));
+ recordResults.sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.id.localeCompare(b.id));
+ projectResults.sort((a,b)=>b.score-a.score||a.project.headings[0].localeCompare(b.project.headings[0],'zh-CN-u-co-pinyin')||a.id.localeCompare(b.id));
  return {terms,records:recordResults,projects:projectResults};
 }
 
 const LOGIE_SCHEMA='log-logie-v1';
 const LOGIE_MODES=Object.freeze({
-  对话:'直接结合手账全库回答问题，清楚交代依据来源与范围；没有记录的事项如实说明，不编造日期、进度、回复或收支数字。',
-  工作:'按用户目标基于手账全库完成系统性整理、复盘、规划、跨项目对照或文稿起草。结构清晰、分节展开，逐项标注具体记录 [R数字] 与项目 [P数字]，明确区分已记录事实与建议推论，不虚构未发生的完成或获批状态。'
+  对话:'直接结合手账全库回答问题，简洁明确地交代依据来源与范围；引用具体记录用[R数字]、项目用[P数字]。没有记录的事项如实说明，不编造日期、进度、回复或收支数字。',
+  工作:'按用户目标基于手账全库完成系统性整理、复盘、规划、跨项目对照或文稿起草。使用清晰分节与要点展开，逐项标注具体记录[R数字]与项目[P数字]，关键原话可用引用块摘出，明确区分已记录事实与建议推论，不虚构未发生的完成或获批状态。'
 });
 
 const FORBIDDEN_SECRET_KEYS=new Set(['token','apiKey','apikey','secret','authorization']);
@@ -553,6 +730,18 @@ function validateLogieState(value){
 }
 
 function emptyLogieState(){return {schema:LOGIE_SCHEMA,threads:[],memories:[],runs:[]};}
+
+function validateMcpConfig(value){
+  if(!value||value.schema!=='log-mcp-v1'||typeof value.key!=='string'||!/^log_mcp_[A-Za-z0-9_-]{24,96}$/.test(value.key))throw new Error('MCP配置格式无效');
+  return {
+    schema:'log-mcp-v1',
+    key:value.key,
+    url:typeof value.url==='string'&&value.url?value.url:'http://127.0.0.1:38421/mcp',
+    stdioCommand:typeof value.stdioCommand==='string'&&value.stdioCommand?value.stdioCommand:'/usr/local/bin/node',
+    stdioScript:typeof value.stdioScript==='string'?value.stdioScript:'',
+    updatedAt:typeof value.updatedAt==='string'&&value.updatedAt?value.updatedAt:new Date().toISOString()
+  };
+}
 
 function mergeItemsByUpdatedAt(a=[],b=[]){
   const map=new Map();
@@ -589,7 +778,6 @@ function parseProviderUsage(provider,data){
     const reasoningOutputTokens=Math.max(0,Number(u.thoughtsTokenCount||0));
     const cand=Math.max(0,Number(u.candidatesTokenCount||0));
     const totalRaw=Math.max(0,Number(u.totalTokenCount||0));
-    // Gemini reports candidatesTokenCount separately from thoughtsTokenCount in v1beta.
     const outputTokens=totalRaw>=inputTokens+cand+reasoningOutputTokens?cand+reasoningOutputTokens:Math.max(cand,totalRaw-inputTokens);
     const totalTokens=Math.max(totalRaw,inputTokens+outputTokens);
     if(!totalTokens)return null;
@@ -647,81 +835,213 @@ function shanghaiDateOf(iso){
   return new Date(t+28800000).toISOString().slice(0,10);
 }
 
-function recordCompactSummary(r,projectMap){
+function recordCompactSummary(r,projectMap,maxChars=900){
   const heads=r.heads.filter(h=>!h.data.archived);
   const d=(heads[0]||r.heads[0]).data;
-  const type=recordType(d),cal=isScheduledRecord(d)?recordCalendar(d):null;
-  const pNames=recordProjectIds(d).map(id=>projectMap.get(id)?.headings?.join(' ／ ')||id);
+  const cal=isScheduledRecord(d)?recordCalendar(d):null;
+  const pIds=recordProjectIds(d);
+  const pNames=pIds.map(id=>projectMap.get(id)?.headings?.join(' ／ ')||id);
   const money=d.finance?`${d.finance.direction==='income'?'收入':'支出'}${moneyLabel(financeSignedMinor(d.finance),d.finance.direction)}元`:'';
   const text=r.conflict?r.heads.map((h,i)=>`[分歧${i+1}] ${h.data.text}`).join(' | '):d.text;
   return {
     recordId:r.id,
     date:d.date,
     type:recordTypeLabel(d),
+    recordType:recordType(d),
     time:cal?.time?calendarTimeLabel(cal):'',
     location:cal?.location||'',
     finance:money,
+    projectIds:pIds,
     projects:pNames,
     conflict:!!r.conflict,
-    text:text.slice(0,900)
+    text:text.slice(0,maxChars)
   };
 }
 
-function retrieveLogieContext({records,projects,events=[],today='',query='',phrases=[],mode='对话',runsSummary=null}){
+const _LOGIE_STOP_RE=/(请帮我|帮我|请问|能不能|可以帮我|麻烦|告诉我|整理一下|总结一下|梳理一下|查一下|找一下|看一下|列一下|分析一下|复盘一下|有没有|有什么|整理|总结|梳理|查找|查询|看看|列出|分析|复盘|哪些|什么|怎么|如何|为什么|所有|全部|相关|关于|里面|其中|以及|还有|或者|一下|我的|目前|现在|已经|需要|应该|准备|计划|记录|手账|今天|今日|昨天|昨日|前天|明天|明日|后天|本周|这周|这一周|上周|下周|本月|这个月|上月|下月|近期|最近|今年|[的之和与及跟在把对了着过吗呢吧啊呀哦])/g;
+const _LOGIE_TYPE_HINTS=[
+  ['deadline',/(ddl|截止|到期|交稿|提交|死线|期限|deadline)/i],
+  ['calendar',/(日程|课表|上课|安排|会议|行程|去哪|几点)/i],
+  ['finance',/(财务|支出|收入|花销|花费|花了|开销|收支|金额|账单|赚钱|预算|元)/i],
+  ['excerpt',/(摘抄|原文|引文|书摘|引用|原话|语录)/i],
+  ['action',/(行动|待办|todo|任务|推进|办理)/i],
+  ['note',/(想法|思考|随记|复盘|笔记|灵感)/i]
+];
+function _weekRangeOf(date,offsetWeeks=0){
+  const wdMap={MON:0,TUE:1,WED:2,THU:3,FRI:4,SAT:5,SUN:6};
+  const wd=wdMap[weekdayEn(date)]??0;
+  const mon=dateOffset(date,-wd+offsetWeeks*7);
+  return {start:mon,end:dateOffset(mon,6)};
+}
+function _monthRangeOf(ym){return {start:ym+'-01',end:ym+'-31'};}
+
+function extractLogieQueryPlan(query='',phrases=[],today=''){
+  const raw=String(query||'')+' '+(Array.isArray(phrases)?phrases.join(' '):'');
+  const norm=searchNormalize(raw);
+  const dateRanges=[];
+  const datePrefixes=[];
+  const validToday=/^\d{4}-\d{2}-\d{2}$/.test(today);
+  if(validToday){
+    if(/(今天|今日|当天|today)/i.test(norm))dateRanges.push({start:today,end:today});
+    if(/(昨天|昨日|yesterday)/i.test(norm)){const d=dateOffset(today,-1);dateRanges.push({start:d,end:d});}
+    if(/前天/.test(norm)){const d=dateOffset(today,-2);dateRanges.push({start:d,end:d});}
+    if(/(明天|明日|tomorrow)/i.test(norm)){const d=dateOffset(today,1);dateRanges.push({start:d,end:d});}
+    if(/后天/.test(norm)){const d=dateOffset(today,2);dateRanges.push({start:d,end:d});}
+    if(/(本周|这周|这一周|本星期|这星期|this week)/i.test(norm))dateRanges.push(_weekRangeOf(today,0));
+    if(/(上周|上一周|上星期|last week)/i.test(norm))dateRanges.push(_weekRangeOf(today,-1));
+    if(/(下周|下一周|下星期|next week)/i.test(norm))dateRanges.push(_weekRangeOf(today,1));
+    if(/(本月|这个月|当月|this month)/i.test(norm))dateRanges.push(_monthRangeOf(today.slice(0,7)));
+    if(/(上月|上个月|last month)/i.test(norm))dateRanges.push(_monthRangeOf(monthOffset(today.slice(0,7),-1)));
+    if(/(下月|下个月|next month)/i.test(norm))dateRanges.push(_monthRangeOf(monthOffset(today.slice(0,7),1)));
+    if(/(近期|最近|近来|近两周|最近两周|recent)/i.test(norm))dateRanges.push({start:dateOffset(today,-14),end:dateOffset(today,14)});
+    if(/(今年|本年|this year)/i.test(norm))dateRanges.push({start:today.slice(0,4)+'-01-01',end:today.slice(0,4)+'-12-31'});
+    for(const m of norm.matchAll(/(\d{1,2})月(?:(\d{1,2})[日号])?/g)){
+      const mo=Number(m[1]),da=m[2]?Number(m[2]):0;
+      if(mo>=1&&mo<=12){
+        const ym=today.slice(0,4)+'-'+String(mo).padStart(2,'0');
+        if(da>=1&&da<=31){const d=ym+'-'+String(da).padStart(2,'0');dateRanges.push({start:d,end:d});datePrefixes.push(d);}
+        else{dateRanges.push(_monthRangeOf(ym));datePrefixes.push(ym);}
+      }
+    }
+  }
+  for(const m of norm.matchAll(/20\d{2}[-./](\d{1,2})(?:[-./](\d{1,2}))?/g)){
+    const full=m[0].replace(/[./]/g,'-').replace(/-(\d)(?=-|$)/g,'-0$1');
+    datePrefixes.push(full);
+    if(full.length===10)dateRanges.push({start:full,end:full});
+    else if(full.length===7)dateRanges.push(_monthRangeOf(full));
+  }
+  const typeBoosts=[];
+  for(const [type,re] of _LOGIE_TYPE_HINTS)if(re.test(norm))typeBoosts.push(type);
+
+  const exactTerms=[...new Set([...(Array.isArray(phrases)?phrases.flatMap(searchTerms):[]),...searchTerms(query)])];
+  const cleaned=norm.replace(_LOGIE_STOP_RE,' ').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
+  const keywords=new Set();
+  for(const p of (Array.isArray(phrases)?phrases.flatMap(searchTerms):[]))if(p.length>=1)keywords.add(p);
+  for(const tok of cleaned.split(/\s+/u).filter(Boolean)){
+    if(/^[a-z0-9]+$/i.test(tok)){if(tok.length>=2)keywords.add(tok);}
+    else if(tok.length>=2&&tok.length<=12){keywords.add(tok);}
+    else if(tok.length>12){
+      keywords.add(tok.slice(0,12));
+      for(let i=0;i<tok.length-1;i+=2)keywords.add(tok.slice(i,i+2));
+    }
+  }
+  // Extract overlapping CJK 2-grams for natural Chinese queries without spaces.
+  const bigrams=new Set();
+  for(const seg of cleaned.match(/[\u3400-\u9fff]{2,}/g)||[]){
+    if(seg.length<=4)keywords.add(seg);
+    for(let i=0;i<seg.length-1&&bigrams.size<28;i++)bigrams.add(seg.slice(i,i+2));
+  }
+  const primaryTerms=[...keywords].filter(Boolean).slice(0,18);
+  const subTerms=[...bigrams].filter(b=>!keywords.has(b)).slice(0,24);
+  return {
+    exactTerms:exactTerms.slice(0,12),
+    primaryTerms,
+    subTerms,
+    dateRanges,
+    datePrefixes:[...new Set(datePrefixes)],
+    typeBoosts
+  };
+}
+
+function _computeFinanceMap(activeRecords){
+  const byProject=new Map();
+  let totalIn=0,totalOut=0;
+  for(let i=0;i<activeRecords.length;i++){
+    const r=activeRecords[i];
+    if(r.conflict||r.data.archived||r.data.type!=='finance'||!r.data.finance)continue;
+    const f=r.data.finance;
+    if(f.direction==='income')totalIn+=f.amountMinor;else totalOut+=f.amountMinor;
+    const ids=recordProjectIds(r.data);
+    for(let k=0;k<ids.length;k++){
+      let cur=byProject.get(ids[k]);
+      if(!cur){cur={incomeMinor:0,expenseMinor:0};byProject.set(ids[k],cur);}
+      if(f.direction==='income')cur.incomeMinor+=f.amountMinor;else cur.expenseMinor+=f.amountMinor;
+    }
+  }
+  return {total:{incomeMinor:totalIn,expenseMinor:totalOut,netMinor:totalIn-totalOut},byProject};
+}
+
+function retrieveLogieContext({records,projects,events=[],today='',query='',phrases=[],mode='对话',runsSummary=null,pinnedRecordIds=[],pinnedProjectIds=[]}){
+  const t0=typeof performance!=='undefined'?performance.now():Date.now();
   const activeProjects=sortProjectsByStartDate(projects.filter(p=>!p.archived));
   const projectMap=new Map(projects.map(p=>[p.id,p]));
   const activeRecords=records.filter(r=>r.conflict?r.heads.some(h=>!h.data.archived):!r.data.archived);
-
-  const terms=[...new Set([...searchTerms(query),...phrases.flatMap(searchTerms)])].slice(0,16);
-  const queryDates=[...new Set((String(query)+' '+phrases.join(' ')).match(/20\d{2}[-./]\d{1,2}(?:[-./]\d{1,2})?/g)||[])].map(s=>s.replace(/[./]/g,'-').replace(/-(\d)(?=-|$)/g,'-0$1'));
+  const index=buildSearchIndex(records,projects);
+  const plan=extractLogieQueryPlan(query,phrases,today);
+  const pinnedRecSet=new Set(pinnedRecordIds||[]);
+  const pinnedProjSet=new Set(pinnedProjectIds||[]);
 
   const typeCounts={};
-  for(const r of activeRecords){
-    const d=(r.data||r.heads[0].data),label=recordTypeLabel(d);
+  for(let i=0;i<activeRecords.length;i++){
+    const d=(activeRecords[i].data||activeRecords[i].heads[0].data),label=recordTypeLabel(d);
     typeCounts[label]=(typeCounts[label]||0)+1;
   }
 
-  // Score projects
-  const scoredProjects=activeProjects.map(p=>{
-    const hay=searchNormalize([...p.headings,projectTypeLabel(p),p.period?.start||'',p.period?.end||''].join('\n'));
-    let score=0;
-    for(const t of terms)if(hay.includes(t))score+=4;
-    return {project:p,score};
-  });
-  const matchedProjects=scoredProjects.filter(x=>x.score>0).sort((a,b)=>b.score-a.score);
+  // Score active projects using pre-normalized index fields (zero redundant normalization).
+  const projScoreMap=new Map();
+  const matchedProjects=[];
+  for(let i=0;i<index.projDocs.length;i++){
+    const pd=index.projDocs[i],p=pd.project;
+    if(p.archived)continue;
+    let score=pinnedProjSet.has(p.id)?1000:0;
+    const hay=pd.normActive||pd.normAll;
+    for(const t of plan.primaryTerms)if(hay.includes(t))score+=(pd.normHeadings.includes(t)?10:5);
+    for(const b of plan.subTerms)if(pd.normHeadings.includes(b))score+=2;
+    if(score>0){projScoreMap.set(p.id,score);matchedProjects.push({project:p,score});}
+  }
+  matchedProjects.sort((a,b)=>b.score-a.score);
   const matchedProjectIds=new Set(matchedProjects.map(x=>x.project.id));
 
-  // Score records across the entire active library
-  const scoredRecords=activeRecords.map(r=>{
-    const heads=r.heads.filter(h=>!h.data.archived);
-    const d=(heads[0]||r.heads[0]).data;
-    const pids=recordProjectIds(d);
-    const pText=pids.map(id=>projectMap.get(id)?.headings?.join(' ')||'').join(' ');
-    const hay=searchNormalize([d.text,recordTypeLabel(d),d.date,d.date.replaceAll('-','.'),pText,isScheduledRecord(d)?recordCalendar(d).location||'':'',d.finance?(d.finance.direction==='income'?'收入':'支出')+' '+(d.finance.amountMinor/100):''].join('\n'));
-    let score=0;
-    for(const t of terms)if(hay.includes(t))score+=5;
-    if(pids.some(id=>matchedProjectIds.has(id)))score+=6;
-    if(queryDates.some(qd=>d.date.startsWith(qd)))score+=8;
+  // Score records using pre-normalized recDocs from the inverted index (single pass, ultra-fast).
+  const recScoreById=new Map();
+  for(let i=0;i<index.recDocs.length;i++){
+    const doc=index.recDocs[i];
+    if(doc.archived)continue;
+    const r=doc.record,d=doc.data;
+    let score=pinnedRecSet.has(r.id)?1000:0;
+    let termHits=0;
+    for(let k=0;k<plan.primaryTerms.length;k++){
+      const t=plan.primaryTerms[k];
+      if(doc.normActive.includes(t)){
+        termHits++;
+        const inBody=doc.normText.includes(t);
+        score+=inBody?10:6;
+      }
+    }
+    if(plan.primaryTerms.length>1&&termHits>=2)score+=termHits*4;
+    if(termHits===0&&plan.subTerms.length){
+      let biHits=0;
+      for(let k=0;k<plan.subTerms.length;k++){if(doc.normActive.includes(plan.subTerms[k]))biHits++;}
+      if(biHits>=2)score+=Math.min(18,biHits*3);
+      else if(biHits===1&&plan.subTerms.length<=2)score+=3;
+    }
+    for(let k=0;k<doc.ids.length;k++){
+      if(pinnedProjSet.has(doc.ids[k]))score+=200;
+      else if(matchedProjectIds.has(doc.ids[k]))score+=8;
+    }
+    if(plan.datePrefixes.some(dp=>d.date.startsWith(dp)))score+=14;
+    if(plan.dateRanges.some(rg=>d.date>=rg.start&&d.date<=rg.end))score+=10;
+    if(plan.typeBoosts.includes(recordType(d)))score+=(score>0||plan.dateRanges.length||!plan.primaryTerms.length?7:3);
     if(today&&d.date===today)score+=1;
-    return {record:r,score,date:d.date,type:recordType(d)};
-  });
+    const prev=recScoreById.get(r.id);
+    if(!prev||score>prev.score)recScoreById.set(r.id,{record:r,score,date:d.date,type:recordType(d)});
+  }
 
   const deep=mode==='工作';
-  const directHits=scoredRecords.filter(x=>x.score>=4).sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.record.id.localeCompare(b.record.id));
-  const limit=deep?120:28;
+  const scoredAll=[...recScoreById.values()];
+  const directHits=scoredAll.filter(x=>x.score>=4).sort((a,b)=>b.score-a.score||b.date.localeCompare(a.date)||a.record.id.localeCompare(b.record.id));
+  const limit=deep?96:36;
 
-  // Always include upcoming DDLs and recent records if few direct hits or broad question
   const upcomingDdls=sortRecordsForList(activeRecords.filter(r=>recordType(r.data||r.heads[0].data)==='deadline'&&(!today||(r.data||r.heads[0].data).date>=today)),'deadline').slice(0,deep?24:10);
-  const recentRecords=sortRecordsForList(activeRecords,'').slice(0,deep?30:12);
+  const recentRecords=sortRecordsForList(activeRecords,'').slice(0,deep?24:12);
 
   const chosenRecords=[];
   const seenRec=new Set();
-  const addRec=(r)=>{if(seenRec.has(r.id)||chosenRecords.length>=limit)return;seenRec.add(r.id);chosenRecords.push(r);};
+  const addRec=(r)=>{if(!r||seenRec.has(r.id)||chosenRecords.length>=limit)return;seenRec.add(r.id);chosenRecords.push(r);};
   for(const x of directHits)addRec(x.record);
   for(const r of upcomingDdls)addRec(r);
   for(const r of recentRecords)addRec(r);
 
-  // Build project citations: matched projects first, plus projects linked to chosen records, plus all active projects in directory
   const chosenProjects=[];
   const seenProj=new Set();
   const addProj=(p)=>{if(!p||seenProj.has(p.id))return;seenProj.add(p.id);chosenProjects.push(p);};
@@ -729,39 +1049,73 @@ function retrieveLogieContext({records,projects,events=[],today='',query='',phra
   for(const r of chosenRecords)for(const pid of recordProjectIds(r.data||r.heads[0].data))addProj(projectMap.get(pid));
   for(const p of activeProjects)addProj(p);
 
-  const projectRefs=chosenProjects.map((p,i)=>({
-    ref:'P'+(i+1),
-    id:p.id,
-    title:p.headings.join(' ／ '),
-    type:projectTypeLabel(p),
-    period:p.period?`${p.period.start}–${p.period.end}`:'未设日期',
-    finance:events.length?(() => {const f=summarizeFinance(events,{start:'0001-01-01',end:'9999-12-31'},p.id);return f.incomeMinor||f.expenseMinor?{income:moneyLabel(f.incomeMinor,'income'),expense:moneyLabel(-f.expenseMinor,'expense'),net:moneyLabel(f.netMinor)}:null;})():null
-  }));
+  // Single O(N) finance pass instead of calling summarizeFinance() per project!
+  const fin=_computeFinanceMap(activeRecords);
+  const projectRefs=chosenProjects.map((p,i)=>{
+    const pf=fin.byProject.get(p.id);
+    const hasFin=pf&&(pf.incomeMinor||pf.expenseMinor);
+    return {
+      ref:'P'+(i+1),
+      id:p.id,
+      title:p.headings.join(' ／ '),
+      type:projectTypeLabel(p),
+      period:p.period?`${p.period.start}–${p.period.end}`:'未设日期',
+      finance:hasFin?{income:moneyLabel(pf.incomeMinor,'income'),expense:moneyLabel(-pf.expenseMinor,'expense'),net:moneyLabel(pf.incomeMinor-pf.expenseMinor)}:null
+    };
+  });
 
-  const recordRefs=chosenRecords.map((r,i)=>({ref:'R'+(i+1),...recordCompactSummary(r,projectMap)}));
+  const maxChars=deep?1200:900;
+  const recordRefs=chosenRecords.map((r,i)=>({ref:'R'+(i+1),...recordCompactSummary(r,projectMap,maxChars)}));
 
-  const totalFinance=events.length?summarizeFinance(events,{start:'0001-01-01',end:'9999-12-31'}):null;
+  const hasTotalFin=fin.total.incomeMinor||fin.total.expenseMinor||events.length>0;
   const overview={
     today,
     totalActiveRecords:activeRecords.length,
     recordsByType:typeCounts,
     totalActiveProjects:activeProjects.length,
-    financeAll:totalFinance?{income:moneyLabel(totalFinance.incomeMinor,'income')+'元',expense:moneyLabel(-totalFinance.expenseMinor,'expense')+'元',net:moneyLabel(totalFinance.netMinor)+'元'}:null,
+    financeAll:hasTotalFin?{income:moneyLabel(fin.total.incomeMinor,'income')+'元',expense:moneyLabel(-fin.total.expenseMinor,'expense')+'元',net:moneyLabel(fin.total.netMinor)+'元'}:null,
     runs:runsSummary||null
   };
 
+  const t1=typeof performance!=='undefined'?performance.now():Date.now();
   return {
     overview,
     records:recordRefs,
     projects:projectRefs,
+    queryPlan:{terms:plan.primaryTerms,dateRanges:plan.dateRanges,typeBoosts:plan.typeBoosts},
     coverage:{
       totalRecords:activeRecords.length,
       totalProjects:activeProjects.length,
       matchedRecords:directHits.length,
       matchedProjects:matchedProjects.length,
       includedRecords:recordRefs.length,
+      retrievalMs:Math.max(0,Math.round((t1-t0)*10)/10),
       mode
     }
+  };
+}
+
+function buildLogieBriefing({records,projects,today='',daysAhead=14,runsSummary=null,memories=[]}){
+  const projectMap=new Map(projects.map(p=>[p.id,p]));
+  const activeRecords=records.filter(r=>r.conflict?r.heads.some(h=>!h.data.archived):!r.data.archived);
+  const activeProjects=sortProjectsByStartDate(projects.filter(p=>!p.archived));
+  const endDate=/^\d{4}-\d{2}-\d{2}$/.test(today)?dateOffset(today,Math.max(1,Math.min(90,Number(daysAhead)||14))):'';
+  const todayRecords=sortRecordsForList(activeRecords.filter(r=>(r.data||r.heads[0].data).date===today),'').map(r=>recordCompactSummary(r,projectMap,600));
+  const upcomingDdls=sortRecordsForList(activeRecords.filter(r=>{const d=r.data||r.heads[0].data;return recordType(d)==='deadline'&&(!today||d.date>=today)&&(!endDate||d.date<=endDate);}),'deadline').map(r=>recordCompactSummary(r,projectMap,400));
+  const overdueDdls=sortRecordsForList(activeRecords.filter(r=>{const d=r.data||r.heads[0].data;return recordType(d)==='deadline'&&today&&d.date<today&&d.date>=dateOffset(today,-14);}),'deadline').map(r=>recordCompactSummary(r,projectMap,300));
+  const recentRecords=sortRecordsForList(activeRecords.filter(r=>(r.data||r.heads[0].data).date!==today),'').slice(0,15).map(r=>recordCompactSummary(r,projectMap,400));
+  const fin=_computeFinanceMap(activeRecords);
+  return {
+    today,
+    weekday:today?weekdayEn(today):'',
+    counts:{activeRecords:activeRecords.length,activeProjects:activeProjects.length,todayRecords:todayRecords.length,upcomingDdls:upcomingDdls.length},
+    todayRecords,
+    upcomingDdls,
+    recentPastDdls:overdueDdls,
+    recentRecords,
+    financeAll:{income:moneyLabel(fin.total.incomeMinor,'income')+'元',expense:moneyLabel(-fin.total.expenseMinor,'expense')+'元',net:moneyLabel(fin.total.netMinor)+'元'},
+    runs:runsSummary||null,
+    memories:(memories||[]).filter(m=>!m.deleted).slice(0,20).map(m=>({id:m.id,text:m.text,updatedAt:m.updatedAt}))
   };
 }
 
@@ -940,6 +1294,32 @@ async function mergeAndSaveLogie(incoming,active,change){
  }
  throw new Error('其他设备正在同步Logie，本机对话已保留，请稍后重试。');
 }
+async function loadMcpConfig(active){
+ try{
+  const file=await github(repo+'/contents/access/mcp.bin?ref='+encodeURIComponent(CONFIG.branch),active.token);
+  if(!/^[a-f0-9]{40}$/.test(file.sha||'')||file.size>65536)throw new Error('MCP配置格式无效。');
+  let bytes;
+  if(file.encoding==='base64'&&typeof file.content==='string')bytes=unb64(file.content.replace(/\s/g,''));
+  else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  else throw new Error('MCP配置格式有误。');
+  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  return{sha:file.sha,config:validateMcpConfig(JSON.parse(decoder.decode(await inflate(await decrypt(active.key,bytes,'mcp')))))};
+ }catch(error){if(error.status===404)return{sha:null,config:null};throw error;}
+}
+async function saveMcpConfig(incoming,active,change){
+ const valid=validateMcpConfig(incoming);
+ for(let attempt=0;attempt<4;attempt++){
+  const remote=await loadMcpConfig(active);
+  if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，请重新操作。');
+  const clear=encoder.encode(JSON.stringify(valid));
+  const compressed=await new Response(new Blob([clear]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+  const packet=await encrypt(active.key,compressed,'mcp');
+  if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，请重新操作。');
+  try{await github(repo+'/contents/access/mcp.bin',active.token,{method:'PUT',body:{message:'log: update mcp access config '+new Date().toISOString(),content:b64(packet),...(remote.sha?{sha:remote.sha}:{}),branch:CONFIG.branch}});return valid;}
+  catch(error){if(error.status!==409&&error.status!==422)throw error;}
+ }
+ throw new Error('其他设备正在更新MCP配置，请稍后重试。');
+}
 async function saveMonthlyExport(value,active,change){
  const item=await validateMonthlyExport(value),name='data/exports/'+item.month+'/'+item.sourceHash+'.bin',aad='monthly:'+item.month+':'+item.sourceHash;
  try{await github(repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.branch),active.token);return {saved:true,sourceHash:item.sourceHash};}catch(error){if(error.status!==404)throw error;}
@@ -971,6 +1351,13 @@ async function apiRequest(event,path){
    if(Number(request.headers.get('Content-Length'))>30*1024*1024)return json({error:'月度存档超过单次容量'},413);
    const text=await request.text();if(encoder.encode(text).length>30*1024*1024)return json({error:'月度存档超过单次容量'},413);
    const incoming=JSON.parse(text),job=writeQueue.then(()=>saveMonthlyExport(incoming,active,change));writeQueue=job.catch(()=>{});return json(await job);
+  }
+  if(path==='api/mcp-config'&&request.method==='GET'){const remote=await loadMcpConfig(active);if(change!==generation)return json({error:'请重新登入。'},401);return json(remote.config||{configured:false});}
+  if(path==='api/mcp-config'&&request.method==='POST'){
+   const size=Number(request.headers.get('Content-Length'));if(size>65536)return json({error:'MCP配置过大。'},413);
+   const text=await request.text();if(encoder.encode(text).length>65536)return json({error:'MCP配置过大。'},413);
+   const incoming=validateMcpConfig(JSON.parse(text));
+   const job=writeQueue.then(()=>saveMcpConfig(incoming,active,change));writeQueue=job.catch(()=>{});return json(await job);
   }
   if(path==='api/logie'&&request.method==='GET'){const remote=await loadLogie(active);if(change!==generation)return json({error:'请重新登入。'},401);return json(remote.state);}
   if(path==='api/logie'&&request.method==='POST'){
