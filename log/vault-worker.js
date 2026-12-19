@@ -1175,10 +1175,120 @@ async function pendingLogin(value,expectedState){
  const returnTo=new URL(value.returnTo,base);if(returnTo.origin!==base.origin||!returnTo.pathname.startsWith(base.pathname))throw new Error('登入返回位置无效。');
  await db('put',{state:value.state,verifier:value.verifier,at:value.at,mode:value.mode,claim:value.claim||null,returnTo:returnTo.href},pendingKey);return{saved:true};
 }
-let state,manifestPromise,generation=0,writeQueue=Promise.resolve();
-async function forget(){generation++;state=null;manifestPromise=null;await db('delete');for(const tab of await self.clients.matchAll({type:'window'}))if(tab.url.startsWith(base.href))tab.postMessage({type:'private-logout'});}
-async function session(){if(state===undefined){const before=generation,stored=await db('get');if(before===generation&&state===undefined)state=stored||null;}if(state&&(state.auth!=='github-oauth-v1'||state.expires<=Date.now()))await forget();return state;}
-async function github(path,token,{raw=false,method='GET',body}={}){
+const sessionLifetime=30*86400_000;
+const validGrant=({token,expiresIn})=>typeof token==='string'&&/^ghu_[A-Za-z0-9_]{24,255}$/.test(token)&&Number.isSafeInteger(expiresIn)&&expiresIn>=60&&expiresIn<=28800;
+const validRenewal=r=>typeof r?.ticket==='string'&&/^[A-Za-z0-9_-]{80,640}$/.test(r.ticket)&&Number.isSafeInteger(r.until);
+const deadline=active=>active.renewal?.until??active.expires;
+const expired=()=>Object.assign(new Error('登入已失效，请重新登入。'),{status:401});
+const unavailable=()=>new Error('暂时无法续期，本机记录已保留，联网后会重试。');
+let state,manifestPromise,generation=0,writeQueue=Promise.resolve(),refreshJob;
+
+async function forget(manual=false){
+ const previous=state,change=++generation;
+ state=null;manifestPromise=null;
+ if(manual)await Promise.all([db('delete'),db('delete',null,pendingKey)]);
+ else if(previous?.renewal){
+  // An old worker's rejection must never evict a newer login.
+  if(!await replaceIfCurrent(previous,null)){if(generation===change)state=undefined;return;}
+ }else await db('delete');
+ if(generation!==change)return;
+ for(const tab of await self.clients.matchAll({type:'window'}))if(tab.url.startsWith(base.href))tab.postMessage({type:'private-logout',manual});
+}
+async function session(){
+ if(state===undefined){const before=generation,stored=await db('get');if(before===generation&&state===undefined)state=stored||null;}
+ // A short GitHub token is needed only for cloud requests. Cached, encrypted
+ // files and local logout stay available offline up to the fixed deadline.
+ if(state&&(state.auth!=='github-oauth-v1'||state.username!==CONFIG.owner||!Number.isFinite(state.expires)||
+   state.renewal&&!validRenewal(state.renewal)||deadline(state)<=Date.now()))await forget();
+ return state;
+}
+async function exchange(data){
+ let response,grant;
+ try{
+  response=await fetch(CONFIG.relay,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(37000),body:JSON.stringify(data)});
+  grant=await response.json();
+ }catch{throw data.action==='refresh'?unavailable():new Error('登入服务暂时无法连接，请稍后重试。');}
+ if(response.ok&&grant&&validGrant(grant)&&validRenewal(grant.renewal))return grant;
+ if([400,401,403].includes(response.status))throw Object.assign(new Error(grant?.error||'请重新登入。'),{status:401});
+ if(data.action!=='refresh')throw new Error('登入服务暂时无法连接，请稍后重试。');
+ if(response.status===503&&validRenewal(grant?.renewal))return {renewal:grant.renewal};
+ throw unavailable();
+}
+async function authorize(code,expectedState){
+ const before=generation,pending=await pendingLogin();
+ if(!pending||pending.state!==expectedState||!/^[A-Za-z0-9_-]{10,160}$/.test(code||''))throw expired();
+ // Keep access tokens and renewal tickets out of window messages and page storage.
+ const started=Date.now(),grant=await exchange({code,verifier:pending.verifier,remember:true});
+ if((await pendingLogin())?.state!==expectedState||before!==generation)throw expired();
+ const result=await signIn(grant.token,grant.expiresIn,grant.renewal,started);
+ await pendingLogin(null,expectedState);
+ return result;
+}
+
+// Only the session which started this exchange may commit its replacement.
+// The check and write share one transaction, including across worker upgrades.
+async function replaceIfCurrent(active,next){
+ const database=await dbPromise;
+ return new Promise((resolve,reject)=>{
+  const tx=database.transaction('session','readwrite'),store=tx.objectStore('session'),read=store.get(base.href);
+  let updated=false;
+  read.onsuccess=()=>{
+   if(!read.result||read.result.csrf!==active.csrf||read.result.renewal?.ticket!==active.renewal.ticket)return;
+   if(next){
+    if(state!==active||deadline(next)<=Date.now())return;
+    store.put(next,base.href);
+   }else store.delete(base.href);
+   updated=true;
+  };
+  tx.oncomplete=()=>resolve(updated);tx.onerror=tx.onabort=()=>reject(tx.error);
+ });
+}
+async function rotate(active){
+ if((await session())!==active)throw expired();
+ const stored=await db('get');
+ if(!stored||stored.csrf!==active.csrf||!validRenewal(stored.renewal))throw expired();
+ if(stored.renewal.ticket!==active.renewal.ticket){
+  if(stored.renewal.until>active.renewal.until||stored.renewal.until<=Date.now()||state!==active)throw expired();
+  Object.assign(active,stored);
+  if(active.expires>Date.now())return;
+ }
+ const started=Date.now(),grant=await exchange({action:'refresh',ticket:active.renewal.ticket});
+ if(state!==active||deadline(active)<=Date.now())throw expired();
+ // Reissue never extends the 30 days, even if the relay or clock changes.
+ const renewal={ticket:grant.renewal.ticket,until:Math.min(grant.renewal.until,deadline(active))};
+ const next={...active,renewal,token:grant.token||'',expires:grant.token?started+(grant.expiresIn-30)*1000:0};
+ if(!await replaceIfCurrent(active,next)||state!==active)throw expired();
+ Object.assign(active,next);
+ if(!grant.token)throw unavailable();
+}
+async function renew(active){
+ if(refreshJob?.active===active)return refreshJob.promise;
+ // A refresh token can only be used once. Share the job between tabs,
+ // parallel file reads and the short overlap when a worker is replaced.
+ const locks=self.navigator?.locks;
+ const promise=locks?locks.request('log:renew:'+base.pathname,()=>rotate(active)):rotate(active);
+ refreshJob={active,promise};
+ try{await promise;}finally{if(refreshJob?.promise===promise)refreshJob=null;}
+}
+async function github(path,auth,options={}){
+ if(typeof auth==='string')return fetchGithub(path,auth,options);
+ const active=auth;
+ if(active.renewal){
+  if((await session())!==active)throw expired();
+  if(active.expires<=Date.now())await renew(active);
+  if(state!==active||deadline(active)<=Date.now())throw expired();
+ }
+ const token=active.token;
+ try{return await fetchGithub(path,token,options);}
+ catch(error){
+  if(error.status!==401||!active.renewal||state!==active)throw error;
+  // A parallel request may already have retired the token we just used.
+  if(token===active.token)await renew(active);
+  if(state!==active||deadline(active)<=Date.now())throw expired();
+  return fetchGithub(path,active.token,options);
+ }
+}
+async function fetchGithub(path,token,{raw=false,method='GET',body}={}){
  const response=await fetch('https://api.github.com/'+path,{method,headers:{Authorization:'Bearer '+token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(20000)});
  if(!response.ok){const err=new Error(response.status===401?'GitHub登入已失效，请重新登入。':response.status===403||response.status===404?'log私有仓库尚未授权读写，请检查GitHub App的安装范围。':'GitHub暂时无法连接，本机记录已保留。');err.status=response.status;throw err;}
  return raw?response.arrayBuffer():response.json();
@@ -1190,7 +1300,7 @@ async function inflate(bytes){return new Response(new Blob([bytes]).stream().pip
 async function ciphertext(name,active){
  const cache=await caches.open('log-ciphertext-v1:'+base.pathname),url=new URL('access/cipher/'+CONFIG.revision+'/'+name,base);
  const existing=await cache.match(url);if(existing)return existing.arrayBuffer();
- const bytes=await github(vaultPath(name),active.token,{raw:true});await cache.put(url,new Response(bytes));return bytes;
+ const bytes=await github(vaultPath(name),active,{raw:true});await cache.put(url,new Response(bytes));return bytes;
 }
 async function manifest(active){const bytes=await ciphertext('manifest.bin',active),m=JSON.parse(decoder.decode(await inflate(await decrypt(active.key,bytes,'manifest'))));if(m.version!==1||!m.files?.['index.html']||!m.files?.['log-app.js'])throw new Error('应用目录有误。');return m.files;}
 async function readingKey(token){
@@ -1203,30 +1313,32 @@ async function verifyWrite(active){
  for(let attempt=0;attempt<3;attempt++){
   const file=await snapshotFile(active);
   readCloudSnapshot(JSON.parse(decoder.decode(await decrypt(active.key,file.bytes,'snapshot'))));
-  try{await github(repo+'/contents/data/snapshot.bin',active.token,{method:'PUT',body:{message:'log: verify owner connection',content:b64(file.bytes),sha:file.sha,branch:CONFIG.branch}});return;}
+  try{await github(repo+'/contents/data/snapshot.bin',active,{method:'PUT',body:{message:'log: verify owner connection',content:b64(file.bytes),sha:file.sha,branch:CONFIG.branch}});return;}
   catch(error){if(error.status!==409&&error.status!==422)throw error;}
  }
  throw new Error('其他设备正在同步，请稍后连接。');
 }
-async function signIn(token,expiresIn){
- if(typeof token!=='string'||!/^ghu_[A-Za-z0-9_]{24,255}$/.test(token)||!Number.isSafeInteger(expiresIn)||expiresIn<60||expiresIn>28800)throw new Error('GitHub登入授权无效，请重新登入。');
+async function signIn(token,expiresIn,renewal,started=Date.now()){
+ if(!validGrant({token,expiresIn})||renewal&&!validRenewal(renewal))throw new Error('GitHub登入授权无效，请重新登入。');
  if(!CONFIG.revision||CONFIG.authMode!=='github-oauth-v1')throw new Error('应用尚未发布。');
  const before=generation,profile=await github('user',token);
  if(profile.id!==CONFIG.ownerId||profile.login!==CONFIG.owner)throw new Error('此账号没有log访问权限。');
  const repository=await github(repo,token);if(!repository.private||repository.id!==CONFIG.repositoryId||repository.owner?.id!==CONFIG.ownerId)throw new Error('必须使用本人拥有的私有仓库。');
- const key=await readingKey(token),next={auth:'github-oauth-v1',username:CONFIG.owner,token,key,expires:Date.now()+(expiresIn-30)*1000,csrf:crypto.randomUUID()};
+ const key=await readingKey(token),next={auth:'github-oauth-v1',username:CONFIG.owner,token,key,expires:started+(expiresIn-30)*1000,csrf:crypto.randomUUID()};
  const files=await manifest(next);await verifyWrite(next);if(before!==generation)throw new Error('连接状态已变化，请重试。');
- await db('put',next);if(before!==generation){await db('delete');throw new Error('连接状态已变化，请重试。');}
+ if(renewal)next.renewal={ticket:renewal.ticket,until:Math.min(renewal.until,started+sessionLifetime)};
+ if(deadline(next)<=Date.now())throw expired();
+ await db('put',next);if(before!==generation)throw new Error('连接状态已变化，请重试。');
  state=next;manifestPromise=Promise.resolve(files);generation++;return{username:next.username};
 }
 async function snapshotFile(active){
- const file=await github(repo+'/contents/data/snapshot.bin?ref='+encodeURIComponent(CONFIG.branch),active.token);
+ const file=await github(repo+'/contents/data/snapshot.bin?ref='+encodeURIComponent(CONFIG.branch),active);
  if(!/^[a-f0-9]{40}$/.test(file.sha||'')||file.size>31*1024*1024)throw new Error('云端记录格式或大小无效，现有记录未覆盖。');
  let bytes;
  if(file.encoding==='base64'&&typeof file.content==='string')bytes=unb64(file.content.replace(/\s/g,''));
- else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+ else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
  else throw new Error('云端记录格式有误，现有记录未覆盖。');
- if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+ if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
  return{sha:file.sha,bytes};
 }
 async function loadSnapshot(active){
@@ -1242,7 +1354,7 @@ async function mergeAndSave(incoming,active,change){
   const clear=encoder.encode(JSON.stringify(merged));if(clear.length>30*1024*1024)throw new Error('记录已达单次同步容量，请先导出备份。');
   const packet=await encrypt(active.key,clear,'snapshot');
   if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，记录留在本机。');
-  try{await github(repo+'/contents/data/snapshot.bin',active.token,{method:'PUT',body:{message:'log: merge records '+new Date().toISOString(),content:b64(packet),sha:remote.sha,branch:CONFIG.branch}});return merged;}
+  try{await github(repo+'/contents/data/snapshot.bin',active,{method:'PUT',body:{message:'log: merge records '+new Date().toISOString(),content:b64(packet),sha:remote.sha,branch:CONFIG.branch}});return merged;}
   catch(error){if(error.status!==409&&error.status!==422)throw error;}
  }
  throw new Error('其他设备正在同步，本机记录已保留，请稍后重试。');
@@ -1251,11 +1363,11 @@ async function loadRunFeed(active,name,version){
  const cache=await caches.open('log-runs-ciphertext-v1:'+base.pathname),cacheKey=new URL('access/run-cipher/'+name,base).href;let bytes;
  const cached=await cache.match(cacheKey);if(version&&cached?.headers.get('X-Log-Version')===version)return JSON.parse(decoder.decode(await inflate(await decrypt(active.key,await cached.arrayBuffer(),'runs'))));
  try{
-  const file=await github(repo+'/contents/data/runs/'+name+'.bin?ref='+encodeURIComponent(CONFIG.branch),active.token);
+  const file=await github(repo+'/contents/data/runs/'+name+'.bin?ref='+encodeURIComponent(CONFIG.branch),active);
   if(file.size>20*1024*1024)throw new Error('运行日志过大。');
   const previous=await cache.match(cacheKey);if(previous?.headers.get('X-Log-Sha')===file.sha)return JSON.parse(decoder.decode(await inflate(await decrypt(active.key,await previous.arrayBuffer(),'runs'))));
-  if(file.encoding==='base64')bytes=unb64(file.content.replace(/\s/g,''));else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));else throw new Error('运行日志格式无效。');
-  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  if(file.encoding==='base64')bytes=unb64(file.content.replace(/\s/g,''));else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));else throw new Error('运行日志格式无效。');
+  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
   // Authenticate before replacing the last usable encrypted cache.
   const data=JSON.parse(decoder.decode(await inflate(await decrypt(active.key,bytes,'runs'))));
   if(name==='index'){if(data.schema!=='log-run-index-v1'||!Array.isArray(data.dates))throw new Error('运行索引无效。');}else if(data.schema==='log-run-day-v1'){if(data.date!==name||!Array.isArray(data.parts)||data.parts.length>24||data.parts.some(p=>!new RegExp('^'+name+'-(0[0-9]|1[0-9]|2[0-3])$').test(p)))throw new Error('运行分段索引无效。');}else{readRunDay(data);if(data.date!==name.slice(0,10))throw new Error('运行日志日期不匹配。');}
@@ -1269,13 +1381,13 @@ async function loadRunFeed(active,name,version){
 }
 async function loadLogie(active){
  try{
-  const file=await github(repo+'/contents/data/logie.bin?ref='+encodeURIComponent(CONFIG.branch),active.token);
+  const file=await github(repo+'/contents/data/logie.bin?ref='+encodeURIComponent(CONFIG.branch),active);
   if(!/^[a-f0-9]{40}$/.test(file.sha||'')||file.size>16*1024*1024)throw new Error('Logie云端数据格式无效。');
   let bytes;
   if(file.encoding==='base64'&&typeof file.content==='string')bytes=unb64(file.content.replace(/\s/g,''));
-  else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
   else throw new Error('Logie云端数据格式有误。');
-  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
   return{sha:file.sha,state:validateLogieState(JSON.parse(decoder.decode(await inflate(await decrypt(active.key,bytes,'logie')))))};
  }catch(error){if(error.status===404)return{sha:null,state:emptyLogieState()};throw error;}
 }
@@ -1289,20 +1401,20 @@ async function mergeAndSaveLogie(incoming,active,change){
   const compressed=await new Response(new Blob([clear]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
   const packet=await encrypt(active.key,compressed,'logie');
   if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，Logie记录留在本机。');
-  try{await github(repo+'/contents/data/logie.bin',active.token,{method:'PUT',body:{message:'log: sync logie assistant '+new Date().toISOString(),content:b64(packet),...(remote.sha?{sha:remote.sha}:{}),branch:CONFIG.branch}});return merged;}
+  try{await github(repo+'/contents/data/logie.bin',active,{method:'PUT',body:{message:'log: sync logie assistant '+new Date().toISOString(),content:b64(packet),...(remote.sha?{sha:remote.sha}:{}),branch:CONFIG.branch}});return merged;}
   catch(error){if(error.status!==409&&error.status!==422)throw error;}
  }
  throw new Error('其他设备正在同步Logie，本机对话已保留，请稍后重试。');
 }
 async function loadMcpConfig(active){
  try{
-  const file=await github(repo+'/contents/access/mcp.bin?ref='+encodeURIComponent(CONFIG.branch),active.token);
+  const file=await github(repo+'/contents/access/mcp.bin?ref='+encodeURIComponent(CONFIG.branch),active);
   if(!/^[a-f0-9]{40}$/.test(file.sha||'')||file.size>65536)throw new Error('MCP配置格式无效。');
   let bytes;
   if(file.encoding==='base64'&&typeof file.content==='string')bytes=unb64(file.content.replace(/\s/g,''));
-  else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  else if(file.encoding==='none')bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
   else throw new Error('MCP配置格式有误。');
-  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active.token,{raw:true}));
+  if(bytes.byteLength!==file.size)bytes=new Uint8Array(await github(repo+'/git/blobs/'+file.sha,active,{raw:true}));
   return{sha:file.sha,config:validateMcpConfig(JSON.parse(decoder.decode(await inflate(await decrypt(active.key,bytes,'mcp')))))};
  }catch(error){if(error.status===404)return{sha:null,config:null};throw error;}
 }
@@ -1315,18 +1427,18 @@ async function saveMcpConfig(incoming,active,change){
   const compressed=await new Response(new Blob([clear]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
   const packet=await encrypt(active.key,compressed,'mcp');
   if(change!==generation||(await session())!==active)throw new Error('登入状态已变化，请重新操作。');
-  try{await github(repo+'/contents/access/mcp.bin',active.token,{method:'PUT',body:{message:'log: update mcp access config '+new Date().toISOString(),content:b64(packet),...(remote.sha?{sha:remote.sha}:{}),branch:CONFIG.branch}});return valid;}
+  try{await github(repo+'/contents/access/mcp.bin',active,{method:'PUT',body:{message:'log: update mcp access config '+new Date().toISOString(),content:b64(packet),...(remote.sha?{sha:remote.sha}:{}),branch:CONFIG.branch}});return valid;}
   catch(error){if(error.status!==409&&error.status!==422)throw error;}
  }
  throw new Error('其他设备正在更新MCP配置，请稍后重试。');
 }
 async function saveMonthlyExport(value,active,change){
  const item=await validateMonthlyExport(value),name='data/exports/'+item.month+'/'+item.sourceHash+'.bin',aad='monthly:'+item.month+':'+item.sourceHash;
- try{await github(repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.branch),active.token);return {saved:true,sourceHash:item.sourceHash};}catch(error){if(error.status!==404)throw error;}
+ try{await github(repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.branch),active);return {saved:true,sourceHash:item.sourceHash};}catch(error){if(error.status!==404)throw error;}
  const bytes=encoder.encode(JSON.stringify(item)),compressed=await new Response(new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer(),packet=await encrypt(active.key,compressed,aad);
  if(change!==generation||(await session())!==active)throw new Error('请重新登入');
- try{await github(repo+'/contents/'+name,active.token,{method:'PUT',body:{message:'log: archive '+item.month,content:b64(packet),branch:CONFIG.branch}});}
- catch(error){if(![409,422].includes(error.status))throw error;await github(repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.branch),active.token);}
+ try{await github(repo+'/contents/'+name,active,{method:'PUT',body:{message:'log: archive '+item.month,content:b64(packet),branch:CONFIG.branch}});}
+ catch(error){if(![409,422].includes(error.status))throw error;await github(repo+'/contents/'+name+'?ref='+encodeURIComponent(CONFIG.branch),active);}
  return {saved:true,sourceHash:item.sourceHash};
 }
 const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{...forcedHeaders,'Content-Type':'application/json; charset=utf-8'}});
@@ -1339,7 +1451,7 @@ async function apiRequest(event,path){
   if(!source?.url.startsWith(base.href)||request.headers.get('X-Log-CSRF')!==active.csrf||!/^application\/json\b/.test(request.headers.get('Content-Type')||''))return json({error:'请求无效。'},403);
  }
  try{
-  if(path==='api/logout'&&request.method==='POST'){await forget();return json({ok:true});}
+  if(path==='api/logout'&&request.method==='POST'){await forget(true);return json({ok:true});}
   if(request.method==='GET'&&(path==='api/runs'||path==='api/runs-index')){
    const date=new URL(request.url).searchParams.get('date'),name=path==='api/runs-index'?'index':date;
    if(name!=='index'){try{dayWindow(name);}catch{return json({error:'运行日期无效。'},400);}}
@@ -1374,7 +1486,7 @@ async function apiRequest(event,path){
    const job=writeQueue.then(()=>mergeAndSave(incoming,active,change));writeQueue=job.catch(()=>{});return json(await job);
   }
   return json({error:'未找到操作。'},404);
- }catch(error){if(error.status===401){await forget();return json({error:'请重新登入。'},401);}return json({error:error.message||'同步未完成，本机记录已保留。'},502);}
+ }catch(error){if(error.status===401){if(state===active&&change===generation)await forget();return json({error:'请重新登入。'},401);}return json({error:error.message||'同步未完成，本机记录已保留。'},502);}
 }
 async function openFile(active,path,change){
  if(!manifestPromise)manifestPromise=manifest(active).catch(error=>{manifestPromise=null;throw error;});
@@ -1400,14 +1512,24 @@ async function handle(event,url){
  const active=await session();if(!active)return inactive();const change=generation;
  if(!path||path.endsWith('/'))path+='index.html';
  try{const file=await openFile(active,path,change);if(change!==generation)return inactive();return file||new Response(null,{status:404,headers:forcedHeaders});}
- catch(error){if(error.status===401){await forget();return inactive();}return new Response('暂时无法打开，请联网后刷新。',{status:502,headers:{...forcedHeaders,'Content-Type':'text/plain;charset=utf-8'}});}
+ catch(error){if(error.status===401){if(state===active&&change===generation)await forget();return inactive();}return new Response('暂时无法打开，请联网后刷新。',{status:502,headers:{...forcedHeaders,'Content-Type':'text/plain;charset=utf-8'}});}
 }
 self.addEventListener('install',event=>event.waitUntil(Promise.all([self.skipWaiting(),warmPublicShell()])));
 self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));
 self.addEventListener('message',event=>{
  const port=event.ports[0];if(!port||!event.source?.url?.startsWith(base.href))return;
  const message=event.data||{};
- const job=message.type==='login'?signIn(message.token,message.expiresIn):message.type==='session'?session().then(active=>active?{username:active.username}:null):message.type==='logout'?forget():message.type==='login-pending-save'?pendingLogin(message.pending):message.type==='login-pending-read'?pendingLogin():message.type==='login-pending-clear'?pendingLogin(null,message.state):Promise.reject(new Error('请求无效。'));
- event.waitUntil(job.then(result=>port.postMessage({ok:true,result}),error=>port.postMessage({ok:false,error:error.message})));
+ let job;
+ switch(message.type){
+  case 'authorize':job=authorize(message.code,message.state);break;
+  case 'login':job=signIn(message.token,message.expiresIn);break; // older login tabs, original expiry only
+  case 'session':job=session().then(active=>active?{username:active.username,until:deadline(active)}:null);break;
+  case 'logout':job=forget(true);break;
+  case 'login-pending-save':job=pendingLogin(message.pending);break;
+  case 'login-pending-read':job=pendingLogin();break;
+  case 'login-pending-clear':job=pendingLogin(null,message.state);break;
+  default:job=Promise.reject(new Error('请求无效。'));
+ }
+ event.waitUntil(job.then(result=>port.postMessage({ok:true,result}),error=>port.postMessage({ok:false,error:error.message,status:error.status})));
 });
 self.addEventListener('fetch',event=>{const url=new URL(event.request.url);if(url.origin!==base.origin||!url.pathname.startsWith(base.pathname))return;if(publicFiles.has(url.pathname)){if(event.request.method==='GET')event.respondWith(publicResource(event.request));return;}event.respondWith(handle(event,url));});

@@ -7,11 +7,28 @@
   return redirecting;
  }
  window.LogRequestLogin=login;
- navigator.serviceWorker?.addEventListener('message',event=>{if(event.data?.type==='private-logout')void login().catch(()=>{});});
- addEventListener('pagehide',()=>{body.hidden=true;});
- addEventListener('pageshow',async()=>{try{if(await window.LogMember.session())body.hidden=false;else await login();}catch{void login().catch(()=>{});}});
+ let expiryTimer;
+ navigator.serviceWorker?.addEventListener('message',event=>{
+  if(event.data?.type!=='private-logout')return;
+  if(event.data.manual)try{sessionStorage.removeItem('log:oauth-state:'+base.pathname);}catch{}
+  clearTimeout(expiryTimer);body.hidden=true;void login().catch(()=>{});
+ });
+ async function checkSession(){
+  clearTimeout(expiryTimer);
+  try{
+   const active=await window.LogMember.session();
+   if(!active){await login();return;}
+   if(redirecting||document.hidden)return;
+   body.hidden=false;
+   // Long sessions exceed the maximum delay of a single setTimeout.
+   if(Number.isFinite(active.until))expiryTimer=setTimeout(checkSession,Math.min(86400_000,Math.max(1,active.until-Date.now())));
+  }catch{void login().catch(()=>{});}
+ }
+ addEventListener('pagehide',()=>{clearTimeout(expiryTimer);body.hidden=true;});
+ addEventListener('pageshow',checkSession);
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)void checkSession();});
  const current=navigator.serviceWorker?.controller?.scriptURL;
- let worker=new URL('vault-worker.js?auth=github-oauth-v3',base);
+ let worker=new URL('vault-worker.js?auth=github-oauth-v4',base);
  if(current){const active=new URL(current);if(active.origin===base.origin&&active.pathname===worker.pathname)worker=active;}
  if(!current)navigator.serviceWorker?.register(worker,{scope:base.pathname,updateViaCache:'none'}).catch(()=>{});
  // Existing signed-in pages must discover releases too, without clearing their
@@ -27,7 +44,7 @@
   const response=await fetch(url,{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(12000)});if(!response.ok)return;
   const match=(await response.text()).trim().match(/^window\.LOG_ACCESS=Object\.freeze\((\{[\s\S]*\})\);?$/);if(!match)return;
   const config=JSON.parse(match[1]);if(config.ownerId!==199221372||config.repository!=='log-private'||config.origin!==base.origin||config.basePath!==base.pathname||!/^[a-f0-9]{40}$/.test(config.revision||''))return;
-  const next=new URL('vault-worker.js',base);next.search=new URLSearchParams({auth:'github-oauth-v3',revision:config.revision});
+  const next=new URL('vault-worker.js',base);next.search=new URLSearchParams({auth:'github-oauth-v4',revision:config.revision});
   if(navigator.serviceWorker.controller?.scriptURL===next.href){if(pendingReload)await reloadRelease();return;}
   await navigator.serviceWorker.register(next,{scope:base.pathname,updateViaCache:'none'});
   const controlled=()=>navigator.serviceWorker.controller?.scriptURL===next.href;

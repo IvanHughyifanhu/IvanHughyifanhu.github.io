@@ -8,17 +8,18 @@
  const random=()=>base64url(crypto.getRandomValues(new Uint8Array(32)));
  const digest=async value=>base64url(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))));
  const standalone=()=>navigator.standalone===true||window.matchMedia?.('(display-mode: standalone)').matches===true;
- let opening=false,working=false,pollTimer=null,externalReturn=false,waitingHandoff=false;
+ let activated=false,opening=false,working=false,pollTimer=null,externalReturn=false,waitingHandoff=false;
  function destination(address=location.href){try{const u=new URL(address,base);if(u.origin!==base.origin||!u.pathname.startsWith(base.pathname)||u.pathname.startsWith(base.pathname+'access/'))return new URL('#today',base).href;u.searchParams.delete('sign-in');u.searchParams.delete('code');u.searchParams.delete('state');return new URL(u.pathname+u.search+(u.hash||'#today'),base).href;}catch{return new URL('#today',base).href;}}
  function openApp(address){if(opening)return;opening=true;clearTimeout(pollTimer);const target=destination(address),url=new URL(target);if(url.pathname===location.pathname&&url.search===location.search){history.replaceState(null,'',target);location.reload();}else location.replace(target);}
  async function activate(){
   if(!navigator.serviceWorker||!crypto.subtle)throw new Error('请通过 HTTPS 或本机预览地址打开。');
   // A changed app revision must activate before the login message is sent.
   // Comparing only a fixed script URL can reuse a worker with older data rules.
-  const worker=new URL('vault-worker.js',base);worker.search=new URLSearchParams({auth:'github-oauth-v3',revision:config.revision});
+  const worker=new URL('vault-worker.js',base);worker.search=new URLSearchParams({auth:'github-oauth-v4',revision:config.revision});
   await navigator.serviceWorker.register(worker,{scope:base.pathname,updateViaCache:'none'});
-  const controlled=()=>navigator.serviceWorker.controller?.scriptURL===worker.href;if(controlled())return;
-  await new Promise((resolve,reject)=>{const abort=new AbortController();const check=()=>{if(controlled()){clearTimeout(timer);abort.abort();resolve();}};const timer=setTimeout(()=>{abort.abort();reject(new Error('连接启动超时，请刷新。'));},12000);navigator.serviceWorker.addEventListener('controllerchange',check,{signal:abort.signal});check();});
+  const controlled=()=>navigator.serviceWorker.controller?.scriptURL===worker.href;
+  if(!controlled())await new Promise((resolve,reject)=>{const abort=new AbortController();const check=()=>{if(controlled()){clearTimeout(timer);abort.abort();resolve();}};const timer=setTimeout(()=>{abort.abort();reject(new Error('连接启动超时，请刷新。'));},12000);navigator.serviceWorker.addEventListener('controllerchange',check,{signal:abort.signal});check();});
+  activated=true;
  }
  const valid=p=>p&&Number.isFinite(p.at)&&Date.now()-p.at>=0&&Date.now()-p.at<=600000&&/^[A-Za-z0-9_-]{43}$/.test(p.state||'')&&/^[A-Za-z0-9_-]{43}$/.test(p.verifier||'')&&(!p.mode||p.mode==='normal'||p.mode==='standalone'&&/^[A-Za-z0-9_-]{43}$/.test(p.claim||''));
  async function remembered(){
@@ -42,8 +43,7 @@
   return result;
  }
  async function finish(code,value){
-  const grant=await relay({code,verifier:value.verifier});
-  await window.LogMember.login(grant.token,grant.expiresIn);
+  await window.LogMember.authorize(code,value.state);
   await clear(value);
   if(value.mode==='standalone')await relay({action:'clear',state:value.state,claim:value.claim}).catch(()=>{});
   try{window.opener?.postMessage({type:'log-login-complete'},base.origin);}catch{}
@@ -51,6 +51,7 @@
  }
  async function begin(){
   if(!configured)throw new Error('GitHub 登入服务尚未接通。');
+  if(!activated)await activate();
   const old=await pending();if(old?.mode==='standalone')void relay({action:'clear',state:old.state,claim:old.claim}).catch(()=>{});
   const verifier=random(),state=random(),challenge=await digest(verifier),mode=standalone()?'standalone':'normal';
   const value={state,verifier,at:Date.now(),returnTo:destination(),mode};
@@ -76,7 +77,7 @@
   try{await finish(code,value);}catch(error){if(error.status===400||error.status===401||error.status===403)await clear(value);throw error;}
  }
  async function resume(){
-  if(working||opening||externalReturn)return;working=true;clearTimeout(pollTimer);
+  if(!activated||working||opening||externalReturn)return;working=true;clearTimeout(pollTimer);
   try{
    const value=await pending();if(!value||value.mode!=='standalone'){if(waitingHandoff){waitingHandoff=false;throw new Error('本次登入已失效，请重新登入。');}return;}
    waitingHandoff=true;
