@@ -1175,29 +1175,56 @@ async function pendingLogin(value,expectedState){
  const returnTo=new URL(value.returnTo,base);if(returnTo.origin!==base.origin||!returnTo.pathname.startsWith(base.pathname))throw new Error('登入返回位置无效。');
  await db('put',{state:value.state,verifier:value.verifier,at:value.at,mode:value.mode,claim:value.claim||null,returnTo:returnTo.href},pendingKey);return{saved:true};
 }
-const sessionLifetime=30*86400_000;
+const removalKey=base.href+'pending-device-removals';
 const validGrant=({token,expiresIn})=>typeof token==='string'&&/^ghu_[A-Za-z0-9_]{24,255}$/.test(token)&&Number.isSafeInteger(expiresIn)&&expiresIn>=60&&expiresIn<=28800;
-const validRenewal=r=>typeof r?.ticket==='string'&&/^[A-Za-z0-9_-]{80,640}$/.test(r.ticket)&&Number.isSafeInteger(r.until);
-const deadline=active=>active.renewal?.until??active.expires;
+const persistent=r=>r?.persistent===true&&typeof r.ticket==='string'&&/^d2_[a-f0-9]{64}$/.test(r.ticket);
+const validRenewal=r=>persistent(r)||typeof r?.ticket==='string'&&/^[A-Za-z0-9_-]{80,640}$/.test(r.ticket)&&Number.isSafeInteger(r.until);
+const deadline=active=>persistent(active.renewal)?Infinity:active.renewal?.until??active.expires;
 const expired=()=>Object.assign(new Error('登入已失效，请重新登入。'),{status:401});
 const unavailable=()=>new Error('暂时无法续期，本机记录已保留，联网后会重试。');
 let state,manifestPromise,generation=0,writeQueue=Promise.resolve(),refreshJob;
 
+// A queued deletion proof can only disable this device. Even offline, logout
+// deletes the access grant, renewal capability and local key immediately.
+const digest=async text=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(text))),b=>b.toString(16).padStart(2,'0')).join('');
+let removalJob=Promise.resolve();
+function removeDevice(renewal){
+ const job=removalJob.then(async()=>{
+  const pending=new Set(await db('get',null,removalKey)||[]);
+  if(renewal){
+   const ticket=persistent(renewal)?renewal.ticket:'d2_'+await digest('log:upgrade:'+renewal.ticket);
+   pending.add(await digest('log:forget:'+ticket));
+   await db('put',[...pending],removalKey);
+  }
+  if(!pending.size||self.navigator?.onLine===false)return;
+  for(const proof of pending){
+   try{
+    const response=await fetch(CONFIG.relay,{method:'POST',headers:{'Content-Type':'application/json'},credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(4000),body:JSON.stringify({action:'forget',proof})});
+    if(!response.ok||!(await response.json()).forgotten)break;
+    pending.delete(proof);
+   }catch{break;}
+  }
+  if(pending.size)await db('put',[...pending],removalKey);else await db('delete',null,removalKey);
+ });
+ removalJob=job.catch(()=>{});
+ return removalJob;
+}
 async function forget(manual=false){
- const previous=state,change=++generation;
+ const previous=state===undefined?await db('get'):state,change=++generation;
  state=null;manifestPromise=null;
  if(manual)await Promise.all([db('delete'),db('delete',null,pendingKey)]);
  else if(previous?.renewal){
   // An old worker's rejection must never evict a newer login.
   if(!await replaceIfCurrent(previous,null)){if(generation===change)state=undefined;return;}
  }else await db('delete');
- if(generation!==change)return;
- for(const tab of await self.clients.matchAll({type:'window'}))if(tab.url.startsWith(base.href))tab.postMessage({type:'private-logout',manual});
+ const cleanup=validRenewal(previous?.renewal)?removeDevice(previous.renewal):null;
+ if(generation===change)for(const tab of await self.clients.matchAll({type:'window'}))if(tab.url.startsWith(base.href))tab.postMessage({type:'private-logout',manual});
+ await cleanup;
 }
 async function session(){
  if(state===undefined){const before=generation,stored=await db('get');if(before===generation&&state===undefined)state=stored||null;}
  // A short GitHub token is needed only for cloud requests. Cached, encrypted
- // files and local logout stay available offline up to the fixed deadline.
+ // files and local logout stay available offline. Only legacy sessions expire locally.
  if(state&&(state.auth!=='github-oauth-v1'||state.username!==CONFIG.owner||!Number.isFinite(state.expires)||
    state.renewal&&!validRenewal(state.renewal)||deadline(state)<=Date.now()))await forget();
  return state;
@@ -1218,9 +1245,12 @@ async function authorize(code,expectedState){
  const before=generation,pending=await pendingLogin();
  if(!pending||pending.state!==expectedState||!/^[A-Za-z0-9_-]{10,160}$/.test(code||''))throw expired();
  // Keep access tokens and renewal tickets out of window messages and page storage.
- const started=Date.now(),grant=await exchange({code,verifier:pending.verifier,remember:true});
- if((await pendingLogin())?.state!==expectedState||before!==generation)throw expired();
- const result=await signIn(grant.token,grant.expiresIn,grant.renewal,started);
+ const started=Date.now(),grant=await exchange({code,verifier:pending.verifier,remember:true,persistent:true});
+ let result;
+ try{
+  if((await pendingLogin())?.state!==expectedState||before!==generation)throw expired();
+  result=await signIn(grant.token,grant.expiresIn,grant.renewal,started);
+ }catch(error){if(persistent(grant.renewal))await removeDevice(grant.renewal);throw error;}
  await pendingLogin(null,expectedState);
  return result;
 }
@@ -1247,15 +1277,18 @@ async function rotate(active){
  if((await session())!==active)throw expired();
  const stored=await db('get');
  if(!stored||stored.csrf!==active.csrf||!validRenewal(stored.renewal))throw expired();
- if(stored.renewal.ticket!==active.renewal.ticket){
-  if(stored.renewal.until>active.renewal.until||stored.renewal.until<=Date.now()||state!==active)throw expired();
+ if(stored.renewal.ticket!==active.renewal.ticket||stored.token!==active.token){
+  if(deadline(stored)<=Date.now()||state!==active)throw expired();
   Object.assign(active,stored);
   if(active.expires>Date.now())return;
  }
- const started=Date.now(),grant=await exchange({action:'refresh',ticket:active.renewal.ticket});
- if(state!==active||deadline(active)<=Date.now())throw expired();
- // Reissue never extends the 30 days, even if the relay or clock changes.
- const renewal={ticket:grant.renewal.ticket,until:Math.min(grant.renewal.until,deadline(active))};
+ const started=Date.now(),grant=await exchange({action:'refresh',ticket:active.renewal.ticket,persistent:true});
+ const renewal=grant.renewal;
+ if(state!==active||deadline(active)<=Date.now()){
+  if(persistent(renewal)&&state?.renewal?.ticket!==renewal.ticket)await removeDevice(renewal);
+  throw expired();
+ }
+ if(persistent(active.renewal)&&(!persistent(renewal)||active.renewal.ticket!==renewal.ticket))throw unavailable();
  const next={...active,renewal,token:grant.token||'',expires:grant.token?started+(grant.expiresIn-30)*1000:0};
  if(!await replaceIfCurrent(active,next)||state!==active)throw expired();
  Object.assign(active,next);
@@ -1269,6 +1302,31 @@ async function renew(active){
  const promise=locks?locks.request('log:renew:'+base.pathname,()=>rotate(active)):rotate(active);
  refreshJob={active,promise};
  try{await promise;}finally{if(refreshJob?.promise===promise)refreshJob=null;}
+}
+// Revalidate on return before showing cached content. Explicit rejection
+// ends access. Offline, quota and transient failures leave local drafts usable.
+let verifiedAt=0,checking;
+async function visit(){
+ const active=await session();
+ if(!active?.renewal||self.navigator?.onLine===false)return active;
+ const fresh=Date.now()-verifiedAt;
+ if(persistent(active.renewal)&&active.expires>Date.now()&&fresh>=0&&fresh<60000)return active;
+ if(checking?.active===active)return checking.promise;
+ const promise=(async()=>{
+  try{
+   if(!persistent(active.renewal)||active.expires<=Date.now())await renew(active);
+   else{
+    const info=await github(repo,active);
+    if(info.private!==true||info.id!==CONFIG.repositoryId||info.owner?.id!==CONFIG.ownerId)throw expired();
+   }
+   if(state===active)verifiedAt=Date.now();
+  }catch(error){
+   if(state===active&&[401,403,404].includes(error.status))await forget();
+  }
+  return state===active?active:null;
+ })();
+ checking={active,promise};
+ try{return await promise;}finally{if(checking?.promise===promise)checking=null;}
 }
 async function github(path,auth,options={}){
  if(typeof auth==='string')return fetchGithub(path,auth,options);
@@ -1290,6 +1348,7 @@ async function github(path,auth,options={}){
 }
 async function fetchGithub(path,token,{raw=false,method='GET',body}={}){
  const response=await fetch('https://api.github.com/'+path,{method,headers:{Authorization:'Bearer '+token,Accept:raw?'application/vnd.github.raw+json':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{}),credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(20000)});
+ if(response.status===403&&(response.headers.get('x-ratelimit-remaining')==='0'||response.headers.has('retry-after')))throw unavailable();
  if(!response.ok){const err=new Error(response.status===401?'GitHub登入已失效，请重新登入。':response.status===403||response.status===404?'log私有仓库尚未授权读写，请检查GitHub App的安装范围。':'GitHub暂时无法连接，本机记录已保留。');err.status=response.status;throw err;}
  return raw?response.arrayBuffer():response.json();
 }
@@ -1326,10 +1385,10 @@ async function signIn(token,expiresIn,renewal,started=Date.now()){
  const repository=await github(repo,token);if(!repository.private||repository.id!==CONFIG.repositoryId||repository.owner?.id!==CONFIG.ownerId)throw new Error('必须使用本人拥有的私有仓库。');
  const key=await readingKey(token),next={auth:'github-oauth-v1',username:CONFIG.owner,token,key,expires:started+(expiresIn-30)*1000,csrf:crypto.randomUUID()};
  const files=await manifest(next);await verifyWrite(next);if(before!==generation)throw new Error('连接状态已变化，请重试。');
- if(renewal)next.renewal={ticket:renewal.ticket,until:Math.min(renewal.until,started+sessionLifetime)};
+ if(renewal)next.renewal=renewal;
  if(deadline(next)<=Date.now())throw expired();
  await db('put',next);if(before!==generation)throw new Error('连接状态已变化，请重试。');
- state=next;manifestPromise=Promise.resolve(files);generation++;return{username:next.username};
+ state=next;manifestPromise=Promise.resolve(files);generation++;verifiedAt=Date.now();return{username:next.username};
 }
 async function snapshotFile(active){
  const file=await github(repo+'/contents/data/snapshot.bin?ref='+encodeURIComponent(CONFIG.branch),active);
@@ -1509,7 +1568,7 @@ async function handle(event,url){
  if(path.startsWith('api/'))return apiRequest(event,path);
  if(event.request.method!=='GET')return new Response(null,{status:405});
  const inactive=()=>event.request.mode==='navigate'?loginPage():new Response(null,{status:401,headers:forcedHeaders});
- const active=await session();if(!active)return inactive();const change=generation;
+ const active=await (event.request.mode==='navigate'?visit():session());if(!active)return inactive();const change=generation;
  if(!path||path.endsWith('/'))path+='index.html';
  try{const file=await openFile(active,path,change);if(change!==generation)return inactive();return file||new Response(null,{status:404,headers:forcedHeaders});}
  catch(error){if(error.status===401){if(state===active&&change===generation)await forget();return inactive();}return new Response('暂时无法打开，请联网后刷新。',{status:502,headers:{...forcedHeaders,'Content-Type':'text/plain;charset=utf-8'}});}
@@ -1523,7 +1582,9 @@ self.addEventListener('message',event=>{
  switch(message.type){
   case 'authorize':job=authorize(message.code,message.state);break;
   case 'login':job=signIn(message.token,message.expiresIn);break; // older login tabs, original expiry only
-  case 'session':job=session().then(active=>active?{username:active.username,until:deadline(active)}:null);break;
+  case 'session':
+   event.waitUntil(removeDevice());
+   job=visit().then(active=>active?{username:active.username,until:persistent(active.renewal)?null:deadline(active)}:null);break;
   case 'logout':job=forget(true);break;
   case 'login-pending-save':job=pendingLogin(message.pending);break;
   case 'login-pending-read':job=pendingLogin();break;

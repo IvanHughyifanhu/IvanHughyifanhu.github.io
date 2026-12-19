@@ -20,15 +20,17 @@
    if(!active){await login();return;}
    if(redirecting||document.hidden)return;
    body.hidden=false;
-   // Long sessions exceed the maximum delay of a single setTimeout.
-   if(Number.isFinite(active.until))expiryTimer=setTimeout(checkSession,Math.min(86400_000,Math.max(1,active.until-Date.now())));
+   // Recheck authorization without setting an idle or calendar deadline.
+   const delay=Number.isFinite(active.until)?Math.min(300000,Math.max(1,active.until-Date.now())):300000;
+   expiryTimer=setTimeout(checkSession,delay);
   }catch{void login().catch(()=>{});}
  }
  addEventListener('pagehide',()=>{clearTimeout(expiryTimer);body.hidden=true;});
  addEventListener('pageshow',checkSession);
+ addEventListener('online',checkSession);
  document.addEventListener('visibilitychange',()=>{if(!document.hidden)void checkSession();});
  const current=navigator.serviceWorker?.controller?.scriptURL;
- let worker=new URL('vault-worker.js?auth=github-oauth-v4',base);
+ let worker=new URL('vault-worker.js?auth=github-oauth-v5',base);
  if(current){const active=new URL(current);if(active.origin===base.origin&&active.pathname===worker.pathname)worker=active;}
  if(!current)navigator.serviceWorker?.register(worker,{scope:base.pathname,updateViaCache:'none'}).catch(()=>{});
  // Existing signed-in pages must discover releases too, without clearing their
@@ -44,7 +46,7 @@
   const response=await fetch(url,{cache:'no-store',credentials:'same-origin',signal:AbortSignal.timeout(12000)});if(!response.ok)return;
   const match=(await response.text()).trim().match(/^window\.LOG_ACCESS=Object\.freeze\((\{[\s\S]*\})\);?$/);if(!match)return;
   const config=JSON.parse(match[1]);if(config.ownerId!==199221372||config.repository!=='log-private'||config.origin!==base.origin||config.basePath!==base.pathname||!/^[a-f0-9]{40}$/.test(config.revision||''))return;
-  const next=new URL('vault-worker.js',base);next.search=new URLSearchParams({auth:'github-oauth-v4',revision:config.revision});
+  const next=new URL('vault-worker.js',base);next.search=new URLSearchParams({auth:'github-oauth-v5',revision:config.revision});
   if(navigator.serviceWorker.controller?.scriptURL===next.href){if(pendingReload)await reloadRelease();return;}
   await navigator.serviceWorker.register(next,{scope:base.pathname,updateViaCache:'none'});
   const controlled=()=>navigator.serviceWorker.controller?.scriptURL===next.href;

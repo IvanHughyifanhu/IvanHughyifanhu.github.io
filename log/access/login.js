@@ -15,7 +15,7 @@
   if(!navigator.serviceWorker||!crypto.subtle)throw new Error('请通过 HTTPS 或本机预览地址打开。');
   // A changed app revision must activate before the login message is sent.
   // Comparing only a fixed script URL can reuse a worker with older data rules.
-  const worker=new URL('vault-worker.js',base);worker.search=new URLSearchParams({auth:'github-oauth-v4',revision:config.revision});
+  const worker=new URL('vault-worker.js',base);worker.search=new URLSearchParams({auth:'github-oauth-v5',revision:config.revision});
   await navigator.serviceWorker.register(worker,{scope:base.pathname,updateViaCache:'none'});
   const controlled=()=>navigator.serviceWorker.controller?.scriptURL===worker.href;
   if(!controlled())await new Promise((resolve,reject)=>{const abort=new AbortController();const check=()=>{if(controlled()){clearTimeout(timer);abort.abort();resolve();}};const timer=setTimeout(()=>{abort.abort();reject(new Error('连接启动超时，请刷新。'));},12000);navigator.serviceWorker.addEventListener('controllerchange',check,{signal:abort.signal});check();});
@@ -44,6 +44,8 @@
  }
  async function finish(code,value){
   await window.LogMember.authorize(code,value.state);
+  // Best effort: reduce eviction of the encrypted cache on a dormant device.
+  try{void navigator.storage?.persist?.().catch(()=>{});}catch{}
   await clear(value);
   if(value.mode==='standalone')await relay({action:'clear',state:value.state,claim:value.claim}).catch(()=>{});
   try{window.opener?.postMessage({type:'log-login-complete'},base.origin);}catch{}
@@ -100,7 +102,7 @@
   if(externalReturn){try{window.close();}catch{}status.textContent='请点主屏幕上的 log，登入会自动接续。';return;}
   clearTimeout(pollTimer);button.disabled=true;status.textContent='正在打开 GitHub…';begin().catch(fail);
  });
- document.addEventListener('visibilitychange',()=>{if(!document.hidden)void resume();});window.addEventListener('pageshow',()=>void resume());window.addEventListener('online',()=>void resume());
+ document.addEventListener('visibilitychange',()=>{if(!document.hidden)void resume();});window.addEventListener('pageshow',()=>void resume());window.addEventListener('online',()=>{if(activated)void window.LogMember.session().catch(()=>{});void resume();});
  function fail(error){if(opening)return;status.textContent=(error.message||'暂时无法登入，请重试。').replaceAll('登录','登入');button.textContent='使用 GitHub 登入';button.disabled=!configured;}
  start().catch(fail);
 })();
